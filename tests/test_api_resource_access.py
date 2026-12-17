@@ -60,6 +60,39 @@ def _login(client, key):
     return response
 
 
+def test_resume_checks_owner_and_reuses_original_task_id(api_client,monkeypatch):
+    from contextlib import asynccontextmanager
+    from app.api import task_store
+    from app.agent import checkpoints
+    from app.agent.result import AgentResult
+    from app.security.auth import Identity
+    client, server = api_client
+    owner=Identity('alice','a')
+    history.upsert_session('resume-test',user_id='alice',tenant_id='a')
+    task=task_store.create_task('resume-test',owner,'test')
+    task_store.transition(task,'running');task_store.transition(task,'interrupted')
+    @asynccontextmanager
+    async def saver():
+        async def checkpoint(config): return object()
+        yield SimpleNamespace(aget_tuple=checkpoint)
+    async def validate(config): pass
+    async def resumed(*args,**kwargs): return AgentResult(status='success',answer='resumed original task')
+    monkeypatch.setattr(checkpoints,'checkpoint_saver',saver)
+    monkeypatch.setattr(sys.modules['app.agent.main_agent'],'validate_resume',validate,raising=False)
+    monkeypatch.setattr(sys.modules['app.agent.main_agent'],'resume_deep_agent',resumed,raising=False)
+    _login(client,'bob-key')
+    assert client.post(f'/api/tasks/{task}/resume').status_code==404
+    _login(client,'alice-key')
+    response=client.post(f'/api/tasks/{task}/resume')
+    assert response.status_code==200 and response.json()['task_id']==task
+    for _ in range(100):
+        snapshot=client.get(f'/api/tasks/{task}').json()
+        if snapshot['status'] in task_store.TERMINAL: break
+        time.sleep(0.01)
+    assert snapshot['status']=='succeeded' and snapshot['result']=='resumed original task'
+    assert client.post(f'/api/tasks/{task}/resume').status_code==409
+
+
 def test_rate_limit_has_cors_retry_and_request_id_and_does_not_count_preflight(api_client):
     client, server = api_client
     middleware = server.app.middleware_stack

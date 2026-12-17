@@ -23,6 +23,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents.structured_output import ToolStrategy
 from app.agent.result import AgentResult, ArtifactRef, StructuredResultError, retry_structure, structure_retry_budget
 from app.agent.sql_query import DatabaseRun, database_run
+from app.agent.runtime import Execution, SubtaskMiddleware, execution, error_code
+from app.agent.checkpoints import checkpoint_saver, execution_id
+from app.api.task_store import current_task_id
 from app.core.config import settings
 from app.utils.path_utils import resolve_path
 
@@ -90,11 +93,22 @@ main_agent = create_deep_agent(
     backend=file_backend,
     skills=["skills"],
     subagents=[database_query_agent, network_search_agent, knowledge_base_agent],
+    middleware=[SubtaskMiddleware()],
     response_format=ToolStrategy(AgentResult, handle_errors=retry_structure),
 )
 
 
 async def run_deep_agent(task_query: str, session_id: str, identity: Identity | None = None):
+    async with checkpoint_saver() as saver:
+        return await _run_agent(task_query, session_id, identity, saver=saver)
+
+
+async def resume_deep_agent(task_query: str, session_id: str, identity: Identity):
+    async with checkpoint_saver() as saver:
+        return await _run_agent(task_query, session_id, identity, saver=saver, resume=True)
+
+
+async def _run_agent(task_query: str, session_id: str, identity: Identity | None = None, *, saver, resume=False):
     """
     异步流式执行主智能体
 
@@ -153,21 +167,18 @@ async def run_deep_agent(task_query: str, session_id: str, identity: Identity | 
 
     # 持久化:创建/更新会话记录,保存用户问题(供下次运行重放)
     upsert_session(session_id, task_query[:80], identity.user_id, identity.tenant_id)
-    save_message(
-        session_id,
-        "user",
-        task_query,
-        "[]",
-        identity.user_id,
-        identity.tenant_id,
-    )
+    if not resume:
+        save_message(session_id, "user", task_query, "[]", identity.user_id, identity.tenant_id)
 
     # 每次运行使用独立的运行态 thread_id,历史由上方显式注入,避免与 checkpointer 累积重复
-    run_thread_id = f"{session_id}:{uuid.uuid4().hex[:8]}"
-    config = {"configurable": {"thread_id": run_thread_id}, "recursion_limit": settings.agent_recursion_limit}
+    run_id = current_task_id.get() or uuid.uuid4().hex
+    run_thread_id = execution_id(run_id, identity)
+    config = {"configurable": {"thread_id": run_thread_id, "__pregel_checkpointer": saver}, "recursion_limit": settings.agent_recursion_limit}
+    recovered = await validate_resume(config,allow_completed=True) if resume else None
 
     collected_events: list[dict] = []
-    final_result: AgentResult | None = None
+    final_result = (AgentResult.model_validate(recovered.values['structured_response'])
+                    if recovered and not recovered.next else None)
     # 在准备成功后绑定上下文，确保所有绑定都由 finally 清理。
     session_dir_token = set_session_context(session_dir_str)
     session_id_token = set_thread_context(session_id)
@@ -176,38 +187,61 @@ async def run_deep_agent(task_query: str, session_id: str, identity: Identity | 
     event_collector_token = monitor.bind_event_collector(collected_events)
     retry_token = structure_retry_budget.set([2])
     db_scope = DatabaseRun(task_query)
+    state_dir = Path(settings.runtime_state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    db_scope.restore_path = state_dir / f"{run_thread_id}.sql.json"
+    db_scope.restore()
     db_token = database_run.set(db_scope)
+    scope = Execution(required=set(settings.agent_required_sources))
+    scope.state_path = state_dir / f"{run_thread_id}.json"
+    scope.restore()
+    execution_token = execution.set(scope)
 
     try:
         monitor.report_session_dir(session_dir_str)
         monitor._emit("context_report", f"上下文装配: 记忆{context_report['memories']}条 历史{context_report['history_turns']}条 裁剪{context_report['trimmed']}条 tokens={context_report['tokens_after']}/{context_report['tokens_before']}")
         with task_timer():
-            async for chunk in main_agent.astream({"messages": input_messages}, config=config):
-                for node_name, state in chunk.items():
-                    if not state:
-                        continue
-                    if state.get("structured_response") is not None:
-                        final_result = AgentResult.model_validate(state["structured_response"])
-                    if "messages" not in state:
-                        continue
-                    messages = state["messages"]
-                    if messages and isinstance(messages, list):
-                        last_msg = messages[-1]
-                        if node_name == "model":
-                            if getattr(last_msg, "tool_calls", None):
-                                for tool_call in last_msg.tool_calls:
-                                    if tool_call["name"] == "task":
-                                        subagent_type = tool_call["args"]["subagent_type"]
-                                        subagent_desc = tool_call["args"]["description"]
-                                        monitor.report_assistant(subagent_type, {"description": subagent_desc})
+            try:
+                async with asyncio.timeout(scope.remaining()):
+                    async for chunk in main_agent.astream(None if resume else {"messages": input_messages}, config=config):
+                        for node_name, state in chunk.items():
+                            if not state:
+                                continue
+                            if state.get("structured_response") is not None:
+                                final_result = AgentResult.model_validate(state["structured_response"])
+                            if "messages" not in state:
+                                continue
+                            messages = state["messages"]
+                            if messages and isinstance(messages, list):
+                                last_msg = messages[-1]
+                                if node_name == "model" and getattr(last_msg, "tool_calls", None):
+                                    for tool_call in last_msg.tool_calls:
+                                        if tool_call["name"] == "task":
+                                            subagent_type = tool_call["args"]["subagent_type"]
+                                            subagent_desc = tool_call["args"]["description"]
+                                            monitor.report_assistant(subagent_type, {"description": subagent_desc})
+            except Exception as exc:
+                if not any(outcome["status"] == "success" for outcome in scope.outcomes):
+                    raise
+                final_result = scope.partial(f"任务未完整执行：{error_code(exc)}")
             if not final_result:
                 raise StructuredResultError("Agent 未提交符合 Schema 的最终结果")
+            unsuccessful = [outcome for outcome in scope.outcomes if outcome["status"] != "success"]
+            if unsuccessful:
+                final_result.warnings.extend(f"{outcome['name']}：{outcome['error_code']}" for outcome in unsuccessful)
+                successful_names = {outcome["name"] for outcome in scope.outcomes if outcome["status"] == "success"}
+                if scope.required - successful_names:
+                    final_result.status = "failed"
+                    final_result.warnings.append("必要来源缺失，不能视为完整回答")
+                elif final_result.status == "success":
+                    final_result.status = "partial" if successful_names else "failed"
             if db_scope.result:
                 other_assistants = any(event["event"] == "assistant_call" and event["data"].get("assistant_name") != database_query_agent["name"] for event in collected_events)
                 # 直接取数由程序呈现完整原始数据，防止主模型再漏行、改数或声称字段不存在。
                 if not other_assistants and db_scope.response_mode == "table" and all(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.answer = db_scope.answer
-                    final_result.status = db_scope.status
+                    if not unsuccessful:
+                        final_result.status = db_scope.status
                 if db_scope.artifact and not any(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.artifacts.append(ArtifactRef(path=db_scope.artifact, title="数据库查询原始结果"))
             for artifact in final_result.artifacts:
@@ -215,8 +249,18 @@ async def run_deep_agent(task_query: str, session_id: str, identity: Identity | 
                 if not path.is_file():
                     raise StructuredResultError("Agent 引用的生成文件不存在")
                 artifact.path = str(path)
+            from app.agent.evidence import reconcile
+            if scope.remaining() > 0:
+                try:
+                    async with asyncio.timeout(scope.remaining()):
+                        final_result = await reconcile(final_result)
+                except TimeoutError:
+                    final_result.warnings.append("证据核验达到任务期限，结论尚未核实")
+                    if final_result.status == "success":
+                        final_result.status = "partial"
 
     except asyncio.CancelledError:
+        scope.cancelled = True
         mark_task_cancelled()
         save_message(
             session_id,
@@ -244,6 +288,8 @@ async def run_deep_agent(task_query: str, session_id: str, identity: Identity | 
         raise
     else:
         # 正常完成:保存助手最终响应(带真实内容,供历史重放使用)
+        from app.api.task_store import assert_worker_owner
+        assert_worker_owner()
         save_message(
             session_id,
             "assistant",
@@ -255,12 +301,25 @@ async def run_deep_agent(task_query: str, session_id: str, identity: Identity | 
         monitor.report_task_result(final_result)
         return final_result
     finally:
+        scope.persist()
+        monitor._emit("execution_usage", "执行预算统计", {"model_attempts":scope.model_calls,
+            "reserved_tokens":scope.tokens,"subagent_calls":scope.subagent_calls,
+            "tool_calls":scope.tool_calls,
+            "reserved_cost_usd":scope.cost_reserved_usd if settings.agent_max_cost_usd else None})
+        execution.reset(execution_token)
         database_run.reset(db_token)
         monitor.reset_event_collector(event_collector_token)
         structure_retry_budget.reset(retry_token)
         reset_session_context(session_dir_token, session_id_token)
         reset_identity_context(identity_token)
         reset_thread_id(log_token)
+
+
+async def validate_resume(config, *, allow_completed=False):
+    snapshot = await main_agent.aget_state(config)
+    if not snapshot.next and not (allow_completed and snapshot.values.get('structured_response')):
+        raise StructuredResultError("没有未完成的图节点，请重新提交任务")
+    return snapshot
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ class RagConfig:
     rerank_mode: str = "lexical"
     min_score: float = 0.2
     use_calibration: bool = True
+    time_policy_enabled: bool = False
 
     # 查询改写(Query Rewrite)
     # 注意:**数据类默认值是 off**,保证直接构造 RagConfig 的调用方(含既有单元测试)行为与改写功能
@@ -189,6 +190,7 @@ def load_rag_config(**overrides) -> RagConfig:
         top_n=settings.rag_top_n,
         rrf_k=settings.rag_rrf_k,
         sparse_enabled=settings.rag_sparse_enabled,
+        time_policy_enabled=getattr(settings, "rag_time_policy_enabled", False),
         rerank_mode=settings.rag_rerank_mode,
         min_score=settings.rag_min_score,
         query_rewrite=settings.rag_query_rewrite,

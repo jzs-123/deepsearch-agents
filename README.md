@@ -228,7 +228,7 @@ docker compose --env-file .env -f docker/docker-compose.yaml up -d
 | `AUTH_ENABLED` / `AUTH_USERS` | 开启鉴权，将凭证映射到用户与租户 |
 | `RAG_SHARED_KBS` | 显式声明允许读取的公共知识库 |
 
-默认是本地匿名模式。多人部署时配置 `AUTH_USERS` 并使用 HTTPS；旧 `AUTH_API_KEY` 仅映射到固定匿名身份。会话、任务、文件、WebSocket 和知识库都校验身份与作用域，详见 [权限与隔离](docs/agent-security.md)。当前任务运行限于单 Worker，重启后标为中断，详见 [任务恢复](docs/task-recovery.md)。
+默认是本地匿名模式。多人部署时配置 `AUTH_USERS` 并使用 HTTPS；旧 `AUTH_API_KEY` 仅映射到固定匿名身份。会话、任务、文件、WebSocket 和知识库都校验身份与作用域，详见 [权限与隔离](docs/agent-security.md)。可选 Redis Streams、PostgreSQL 与独立 Worker 进行同宿主机多进程部署，支持持久 checkpoint、有限接管和部分结果交付；配置、恢复接口及数据迁移限制见 [多 Worker 部署](docs/multiworker-deployment.md)。
 
 ## API 概览
 

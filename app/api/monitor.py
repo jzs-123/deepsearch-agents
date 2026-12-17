@@ -81,6 +81,17 @@ class ToolMonitor:
         if collector is not None:
             collector.append(payload)
 
+        from app.core.config import settings
+        if settings.task_backend == "redis":
+            try:
+                from app.api.broker import publish_event
+                target_thread = thread_id or get_thread_context()
+                if target_thread:
+                    publish_event(target_thread, payload)
+            except Exception:
+                # 事件已经持久化，前端的 HTTP 补发仍可恢复；不丢弃成功任务。
+                pass
+
         if self.websocket_manager:
             try:
                 thread_id = thread_id or get_thread_context()
@@ -162,6 +173,13 @@ class ToolMonitor:
 
     def report_rag_sources(self, payload: dict[str, Any]) -> None:
         """报告一次 RAG 检索使用的结构化原文依据。"""
+        from app.agent.evidence import register_source
+        for item in payload.get("sources") or []:
+            metadata=item.get("metadata") or {}
+            uri=f"rag://{payload.get('kb','')}/{item.get('source_path',item.get('source',''))}"
+            source=register_source("rag",uri,item.get("source",""),item.get("text",""),
+                locator=str(item.get("chunk_index","")), **{key:metadata[key] for key in ("document_key","revision_id","content_hash","published_at","data_updated_at","effective_from","effective_until") if key in metadata})
+            item["source_id"]=source.source_id
         count = len(payload.get("sources") or [])
         self._emit("rag_sources", f"检索到 {count} 条知识库依据", payload)
 

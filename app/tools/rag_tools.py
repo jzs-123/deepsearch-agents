@@ -159,6 +159,7 @@ def _emit_search_sources(question: str, pipeline: RagPipeline, results: list, ga
                     "score": round(item.score, 4),
                     "dense_score": round(item.dense_score, 4) if item.dense_score is not None else None,
                     "text": item.chunk.text[:1200],
+                    "metadata": item.chunk.metadata,
                 }
                 for item in results
             ],
@@ -186,6 +187,7 @@ def _emit_answer_sources(question: str, pipeline: RagPipeline, answer) -> None:
                     "score": context.get("score", 0),
                     "dense_score": None,
                     "text": str(context.get("text", ""))[:1200],
+                    "metadata": context.get("metadata") or {},
                 }
                 for index, context in enumerate(answer.contexts, start=1)
             ],
@@ -195,7 +197,7 @@ def _emit_answer_sources(question: str, pipeline: RagPipeline, answer) -> None:
 
 @tool
 def search_knowledge_base(
-    question: str, kb_name: str = "", top_n: int = 4, filter_json: str = ""
+    question: str, kb_name: str = "", top_n: int = 4, filter_json: str = "", as_of: str = ""
 ) -> str:
     """
     在企业内部知识库中做混合检索,返回最相关的原文片段(不做总结、不生成答案)
@@ -225,7 +227,7 @@ def search_knowledge_base(
             return f"知识库 {pipeline.kb} 是空的,没有可检索的文档。"
 
         results = pipeline.search(
-            question, top_n=max(1, min(int(top_n), 10)), filter=filter_spec
+            question, top_n=max(1, min(int(top_n), 10)), filter=filter_spec,as_of=as_of or None
         )
         if not results:
             if filter_spec:
@@ -261,7 +263,7 @@ def search_knowledge_base(
 
 
 @tool
-def ask_knowledge_base(question: str, kb_name: str = "", filter_json: str = "") -> str:
+def ask_knowledge_base(question: str, kb_name: str = "", filter_json: str = "", as_of: str = "") -> str:
     """
     向企业内部知识库提问,直接返回带引用来源的答案(内部完成检索 + 大模型生成)
 
@@ -288,7 +290,7 @@ def ask_knowledge_base(question: str, kb_name: str = "", filter_json: str = "") 
         if not len(pipeline.store):
             return f"知识库 {pipeline.kb} 是空的,没有可检索的文档。"
 
-        answer = pipeline.query(question, filter=filter_spec)
+        answer = pipeline.query(question, filter=filter_spec,as_of=as_of or None)
         _emit_answer_sources(question, pipeline, answer)
         if filter_spec and not answer.citations:
             return _filter_miss_message(pipeline.kb, filter_spec, pipeline)

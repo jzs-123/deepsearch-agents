@@ -134,7 +134,9 @@ class OpenAIEmbedder(Embedder):
         self.model = model
         self.dim = int(dim)
         self.batch_size = batch_size
-        self._client = OpenAI(api_key=api_key, base_url=base_url or None, timeout=timeout)
+        from app.core.model_gateway import sync_client
+        self._client = OpenAI(api_key=api_key, base_url=base_url or None, timeout=timeout,
+            max_retries=0, http_client=sync_client())
 
     def encode(self, texts: list[str], is_query: bool = False) -> np.ndarray:
         vectors: list[list[float]] = []

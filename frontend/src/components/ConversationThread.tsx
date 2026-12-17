@@ -13,11 +13,11 @@ import {
   StopOutlined,
   ToolOutlined,
 } from "@ant-design/icons";
-import { Button, Tooltip } from "antd";
+import { Alert, Button, Tooltip } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { getDownloadUrl } from "../lib/api";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import type { ChatTurn, MonitorMessage, OutputFile, RagSourceTrace } from "../types";
+import type { AgentOutput, ChatTurn, MonitorMessage, OutputFile, RagSourceTrace } from "../types";
 
 interface ConversationThreadProps {
   onUseExample: (prompt: string) => void;
@@ -353,6 +353,8 @@ function AssistantMessage({
 
   const durationLabel = getThinkingDuration(events, timestamp, isRunning, now);
   const isCancelled = events.some((event) => event.event === "task_cancelled");
+  const output = [...events].reverse().find((event) => event.event === "task_result")?.data.output as Partial<AgentOutput> | undefined;
+  const warnings = Array.isArray(output?.warnings) ? output.warnings.filter((value): value is string => typeof value === "string") : [];
   const syncLabel = isRunning
     ? `生成中 · 思考 ${durationLabel}`
     : `${isCancelled ? "已取消" : "已同步"} · 用时 ${durationLabel}`;
@@ -380,6 +382,9 @@ function AssistantMessage({
           <ThinkingTimeline events={events} />
         </details>
 
+        {warnings.length > 0 && <Alert type="warning" showIcon message={output?.status === "partial" ? "部分结果，仍有待核实事项" : "结果说明"}
+          description={<ul>{warnings.map((warning,index) => <li key={index}>{warning}</li>)}</ul>} />}
+
         {result ? (
           <div className="assistant-answer">
             <MarkdownRenderer content={result} />
@@ -395,6 +400,26 @@ function AssistantMessage({
         )}
 
         <SourceTrace events={events} />
+        {Array.isArray(output?.claims) && output.claims.length > 0 && <details className="thinking-block">
+          <summary>事实核验与来源冲突</summary>
+          <ul>{output.claims.map((claim,index) => <li key={index}>
+            <strong>{claim.subject} / {claim.attribute}：{claim.value}{claim.unit}</strong>
+            <p>{({high:"高",medium:"中",low:"低",unverified:"待核实"} as Record<string,string>)[claim.confidence] || "待核实"}
+              {claim.decision === "conflict" ? " · 来源冲突" : claim.decision === "superseded" ? " · 保留反证" : ""}</p>
+            <p>{Array.isArray(claim.reasons) ? claim.reasons.join("；") : ""}</p>
+            <small>依据：{claim.evidence_ids.join("、")}</small>
+          </li>)}</ul>
+        </details>}
+        {Array.isArray(output?.sources) && output.sources.length > 0 && <details className="thinking-block">
+          <summary>全部引用依据 · {output.sources.length}</summary>
+          {output.sources.map(source => <section key={source.source_id}>
+            <strong>{source.title || source.source_id}</strong>
+            <p><small>{source.source_id} · {source.type}</small></p>
+            {/^(https?):\/\//i.test(source.uri) && <a href={source.uri} target="_blank" rel="noopener noreferrer">查看原文</a>}
+            {source.locator && <pre>{source.locator}</pre>}
+            <blockquote>{source.excerpt}</blockquote>
+          </section>)}
+        </details>}
 
         <details
           className="thinking-block artifact-block"

@@ -14,6 +14,7 @@
 
 from app.agent.prompts import sub_agents_content
 from app.tools.rag_tools import ask_knowledge_base, list_knowledge_bases, search_knowledge_base
+from app.agent.runtime import SubtaskMiddleware
 
 # 知识库子智能体处理企业内部非结构化文档,与网络搜索助手、数据库查询助手互补
 # tools 声明三件事:能发现有哪些知识库、能只做检索拿原文、也能一步拿到带引用的答案
@@ -22,4 +23,5 @@ knowledge_base_agent = {
     "description": sub_agents_content["rag"]["description"],
     "system_prompt": sub_agents_content["rag"]["system_prompt"],
     "tools": [list_knowledge_bases, search_knowledge_base, ask_knowledge_base],
+    "middleware": [SubtaskMiddleware()],
 }

@@ -64,12 +64,16 @@ export interface TaskSnapshot {
 }
 
 export interface AgentOutput {
-  schema_version: "2.0";
+  schema_version: "2.0" | "3.0";
   status: "success" | "partial" | "refused" | "failed";
   answer: string;
   sources: Array<{ source_id: string; type: string; title: string; uri: string; locator: string; excerpt: string }>;
   artifacts: Array<{ path: string; title: string }>;
   warnings: string[];
+  claims?: Array<{ claim_id: string; subject: string; attribute: string; value: string; unit: string;
+    confidence: "high" | "medium" | "low" | "unverified";
+    decision: "supported" | "selected" | "conflict" | "superseded" | "unverified";
+    reasons: string[]; evidence_ids: string[] }>;
 }
 
 export interface CancelTaskResponse {

@@ -11,6 +11,7 @@ from pathlib import Path
 RETRIEVAL_FIELDS = (
     "chunk_size", "chunk_overlap", "top_k", "top_n", "rrf_k", "sparse_enabled",
     "rerank_mode", "query_rewrite", "query_variants", "retry_on_low_score", "rewrite_synonyms",
+    "time_policy_enabled",
 )
 
 
@@ -19,7 +20,11 @@ class CalibrationRequiredError(ValueError):
 
 
 def retrieval_settings(config):
-    return {field: getattr(config, field) for field in RETRIEVAL_FIELDS}
+    result = {field: getattr(config, field) for field in RETRIEVAL_FIELDS}
+    if config.time_policy_enabled:
+        from app.core.config import settings
+        result['freshness_half_life_days'] = settings.freshness_half_life_days
+    return result
 
 
 def apply_calibration(config, kb, meta, fingerprint):

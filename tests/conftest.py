@@ -56,6 +56,14 @@ os.environ.setdefault("RAG_DATA_DIR", str(_ensure_root() / "_isolated_rag_data")
 os.environ.setdefault("RAG_EMBEDDING_PROVIDER", "hash")
 os.environ.setdefault("SESSIONS_DB_PATH", str(_ensure_root() / "_isolated_sessions.db"))
 os.environ.setdefault("MEMORY_DB_PATH", str(_ensure_root() / "_isolated_memory.db"))
+os.environ.setdefault("CHECKPOINT_SQLITE_PATH", str(_ensure_root() / "_isolated_checkpoints.db"))
+os.environ.setdefault("RUNTIME_STATE_DIR", str(_ensure_root() / "_isolated_runs"))
+# 本机 .env 的登录/生产后端设置不能改变离线用例；鉴权用例自行开启并注入身份。
+os.environ["AUTH_ENABLED"] = "false"
+os.environ["TASK_BACKEND"] = "local"
+os.environ["SESSIONS_DATABASE_URL"] = ""
+os.environ["MEMORY_DATABASE_URL"] = ""
+os.environ["CHECKPOINT_DATABASE_URL"] = ""
 
 
 # ── 3. 夹具 ──────────────────────────────────────────────────────────

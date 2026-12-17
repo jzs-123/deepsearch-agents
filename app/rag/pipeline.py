@@ -23,6 +23,7 @@ import json
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -654,6 +655,7 @@ class RagPipeline:
         top_n: int,
         use_rerank: bool,
         normalized_filter: dict[str, list[str]] | None = None,
+        as_of: datetime | None = None,
     ) -> tuple[list[RetrievedChunk], dict, float]:
         """跑一轮「检索 → (元数据过滤) → 重排」,返回 (最终结果, 检索审计信息, 最终判定分)。
 
@@ -668,10 +670,18 @@ class RagPipeline:
         before = len(candidates)
         if normalized_filter:
             candidates = apply_filter(candidates, normalized_filter)
+        if self.config.time_policy_enabled or as_of is not None:
+            from app.agent.evidence import temporal
+            candidates = [item for item in candidates if temporal(item.chunk.metadata,as_of=as_of)['valid']]
         info = dict(info)
         info["filtered_out"] = before - len(candidates)
         info["pre_filter_count"] = before
-        results = self._apply_rerank(candidates, variants, top_n, use_rerank)
+        results = self._apply_rerank(candidates, variants, len(candidates) if self.config.time_policy_enabled or as_of is not None else top_n, use_rerank)
+        if self.config.time_policy_enabled or as_of is not None:
+            results.sort(key=lambda item: item.score * temporal(item.chunk.metadata,item.chunk.metadata.get('category','general'),as_of)['freshness'], reverse=True)
+            results = results[:top_n]
+            for index,item in enumerate(results,1):
+                item.rank = index
         return results, info, self.grounded_score(results)
 
     # ── 结果序列化(查询缓存用) ──
@@ -761,6 +771,7 @@ class RagPipeline:
         rewrite: bool | None = None,
         filter: dict | None = None,
         _record_audit: bool = True,
+        as_of: str | None = None,
     ) -> list[RetrievedChunk]:
         """混合检索 + 元数据过滤 + 重排,返回最终 top_n 结果。
 
@@ -772,6 +783,10 @@ class RagPipeline:
             因此调用 search 时把它置 False,避免一次问答产生两条日志
         """
         from app.rag.calibration import apply_calibration, retrieval_settings
+        from app.agent.evidence import parsed_time
+        question_time = parsed_time(as_of) if as_of else None
+        if as_of and question_time is None:
+            raise ValueError('as_of 必须是 ISO 日期或带时区的时间')
         if self.config is not self._calibrated_config:
             self._base_config = self.config
         self.config, calibration = apply_calibration(
@@ -782,6 +797,8 @@ class RagPipeline:
         self.cache.result_policy = json.dumps({
             "settings": retrieval_settings(self.config), "threshold": self.config.min_score,
             "top_k": top_k, "top_n": top_n, "rerank": rerank, "rewrite": rewrite,
+            "time_window": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H') if self.config.time_policy_enabled else None,
+            "as_of": question_time.isoformat() if question_time else None,
         }, sort_keys=True, ensure_ascii=False)
         top_k = top_k or self.config.top_k
         top_n = top_n or self.config.top_n
@@ -822,6 +839,10 @@ class RagPipeline:
         }
         if cached_payload is not None:
             restored = self._restore_results(cached_payload.get("results") or [])
+            if restored is not None and (self.config.time_policy_enabled or question_time is not None):
+                from app.agent.evidence import temporal
+                if any(not temporal(item.chunk.metadata,as_of=question_time)['valid'] for item in restored):
+                    restored = None
             if restored is not None:
                 cache_info["hit"] = True
                 self.last_search_debug = {
@@ -859,7 +880,7 @@ class RagPipeline:
             rewrite_result = self._rewriter(mode).rewrite_detailed(question)
             used_variants = rewrite_result.variants
             results, search_info, gate = self._search_once(
-                used_variants, top_k, top_n, use_rerank, normalized_filter
+                used_variants, top_k, top_n, use_rerank, normalized_filter, question_time
             )
             retry["gate_before"] = round(gate, 4)
             retry["reason"] = "首轮即改写,无需重试"
@@ -867,7 +888,7 @@ class RagPipeline:
             # 首轮:只用原始查询(与改写功能引入前的路径一致)
             used_variants = [question]
             results, search_info, gate_before = self._search_once(
-                used_variants, top_k, top_n, use_rerank, normalized_filter
+                used_variants, top_k, top_n, use_rerank, normalized_filter, question_time
             )
             retry["gate_before"] = round(gate_before, 4)
 
@@ -877,7 +898,7 @@ class RagPipeline:
                 retry_variants = rewrite_result.variants
                 if len(retry_variants) > 1:
                     retry_results, retry_info, gate_after = self._search_once(
-                        retry_variants, top_k, top_n, use_rerank, normalized_filter
+                        retry_variants, top_k, top_n, use_rerank, normalized_filter, question_time
                     )
                     retry.update(
                         triggered=True,
@@ -971,13 +992,14 @@ class RagPipeline:
         top_k: int | None = None,
         top_n: int | None = None,
         filter: dict | None = None,
+        as_of: str | None = None,
     ) -> Answer:
         """检索 + 生成,返回带引用的完整答案。
 
         :param filter: 元数据过滤,直接透传给 `search()`(见 metadata.py 的匹配规则)
         """
         started = time.time()
-        chunks = self.search(question, top_k=top_k, top_n=top_n, filter=filter, _record_audit=False)
+        chunks = self.search(question, top_k=top_k, top_n=top_n, filter=filter, _record_audit=False,as_of=as_of)
         filter_spec = {str(key): value for key, value in (filter or {}).items()}
         canonical = canonical_filter(filter)
 
@@ -1202,15 +1224,23 @@ def get_pipeline(
         config.sparse_enabled,
         config.cache_enabled,
         config.audit_enabled,
+        config.time_policy_enabled,
         create,
         id(embedder),
     )
     if embedder is not None:
         # 外部注入的 embedder 不缓存,避免测试之间互相污染
         return RagPipeline(kb=kb_name, config=config, embedder=embedder, create=create)
-    if key not in _PIPELINES:
-        _PIPELINES[key] = RagPipeline(kb=kb_name, config=config, create=create)
-    return _PIPELINES[key]
+    from app.rag.locking import knowledge_lock
+    with knowledge_lock(config.kb_dir(kb_name)):
+        meta_path = config.kb_dir(kb_name) / 'meta.json'
+        stamp = (meta_path.stat().st_mtime_ns,meta_path.stat().st_size) if meta_path.exists() else None
+        cached = _PIPELINES.get(key)
+        if cached is None or getattr(cached,'_disk_stamp',None) != stamp:
+            cached = RagPipeline(kb=kb_name, config=config, create=create)
+            cached._disk_stamp = stamp
+            _PIPELINES[key] = cached
+        return cached
 
 
 def clear_pipeline_cache() -> None:

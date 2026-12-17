@@ -12,7 +12,8 @@ test("replay and live messages merge in sequence without duplicates or previous 
 test("versioned answers consume v2 and legacy v1; unknown schemas are not silently accepted", () => {
   assert.equal(resultAnswer({ output: { schema_version: "2.0", answer: "new" }, result: "old" }), "new");
   assert.equal(resultAnswer({ output: { schema_version: "1.0", answer: "legacy" } }), "legacy");
-  assert.equal(resultAnswer({ output: { schema_version: "3.0", answer: "unknown" }, result: "old" }), null);
+  assert.equal(resultAnswer({ output: { schema_version: "3.0", answer: "verified" }, result: "old" }), "verified");
+  assert.equal(resultAnswer({ output: { schema_version: "4.0", answer: "unknown" }, result: "old" }), null);
   assert.equal(resultAnswer({ output: { schema_version: "2.0", answer: 123 } }), null);
   assert.equal(resultAnswer({ result: "old task" }), "old task");
 });

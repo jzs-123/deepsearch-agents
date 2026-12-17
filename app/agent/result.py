@@ -13,6 +13,45 @@ class SourceRef(BaseModel):
     uri: str = ""
     locator: str = ""
     excerpt: str = ""
+    publisher: str = ""
+    observed_at: str = ""
+    published_at: str = ""
+    data_updated_at: str = ""
+    effective_from: str = ""
+    effective_until: str = ""
+    revision_id: str = ""
+    document_key: str = ""
+    content_hash: str = ""
+    approval_key: str = ""
+    namespace: str = ""
+    authority: Literal["primary", "unknown"] = "unknown"
+
+
+class FactClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    claim_id: str
+    domain: Literal["inventory", "internal_policy", "public_policy", "news", "general"] = "general"
+    subject: str
+    attribute: str
+    value: str
+    unit: str = ""
+    scope: str = ""
+    observed_at: str = ""
+    evidence_ids: list[str]
+    quote: str = ""
+    confidence: Literal["high", "medium", "low", "unverified"] = "unverified"
+    decision: Literal["supported", "selected", "conflict", "superseded", "unverified"] = "unverified"
+    reasons: list[str] = Field(default_factory=list)
+
+    @field_validator('claim_id','subject','attribute','value')
+    @classmethod
+    def nonempty_fact(cls,value):
+        if not value.strip(): raise ValueError('事实标识、主体、属性和值不能为空')
+        return value
+
+
+class ClaimsOutput(BaseModel):
+    claims: list[FactClaim]
 
 
 class ArtifactRef(BaseModel):
@@ -24,12 +63,13 @@ class ArtifactRef(BaseModel):
 class AgentResult(BaseModel):
     """通过此工具提交最终答案；sources/artifacts 只列实际使用或生成的对象。"""
     model_config = ConfigDict(extra="forbid", strict=True)
-    schema_version: Literal["2.0"] = "2.0"
+    schema_version: Literal["2.0", "3.0"] = "3.0"
     status: Literal["success", "partial", "refused", "failed"]
     answer: str = Field(min_length=1)
     sources: list[SourceRef] = Field(default_factory=list)
     artifacts: list[ArtifactRef] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    claims: list[FactClaim] = Field(default_factory=list)
 
     @field_validator("answer")
     @classmethod

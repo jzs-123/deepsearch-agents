@@ -49,6 +49,15 @@ def read_file_content(
     :param instruction: 模型传入的读取意图，用于监控展示，不改变底层解析逻辑
     :return: 文件文本内容、表格摘要，或中文错误提示
     """
+    content = _read_file_content(filename, instruction)
+    if not content.startswith(('错误：','读取文件出错:','读取 Excel 失败:')):
+        from app.agent.evidence import register_source
+        source = register_source('upload',filename,filename,content,locator='提取文本')
+        return f'[source_id: {source.source_id}]\n{content}'
+    return content
+
+
+def _read_file_content(filename, instruction):
     monitor.report_tool(
         "文件内容读取工具", {"filename": filename, "instruction": instruction}
     )

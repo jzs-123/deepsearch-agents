@@ -19,7 +19,7 @@ _db_path = Path(settings.sessions_db_path)
 _db_path.parent.mkdir(parents=True, exist_ok=True)
 
 # 线程锁，保证多协程并发写入安全
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 class SessionAccessError(PermissionError):
@@ -28,6 +28,9 @@ class SessionAccessError(PermissionError):
 
 def _get_conn() -> sqlite3.Connection:
     """获取 SQLite 连接，自动创建表。"""
+    if settings.sessions_database_url:
+        from app.utils.postgres_connection import PostgresConnection
+        return PostgresConnection(settings.sessions_database_url)
     conn = sqlite3.connect(str(_db_path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -102,12 +105,20 @@ def _init_db(conn: sqlite3.Connection) -> None:
     task_columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     if "output_json" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN output_json TEXT NOT NULL DEFAULT '{}'")
+    if "worker_id" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''")
+    if "resume_requested" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN resume_requested INTEGER NOT NULL DEFAULT 0")
+    if "queued_at" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''")
     conn.commit()
 
 
 # 模块加载时初始化
 _conn = _get_conn()
 _init_db(_conn)
+if hasattr(_conn, "release_schema_lock"):
+    _conn.release_schema_lock()
 
 
 def _now_iso() -> str:
@@ -180,12 +191,14 @@ def list_sessions(
     tenant_id: str = "default",
 ) -> list[dict[str, Any]]:
     """列出最近会话，按更新时间倒序。"""
-    rows = _conn.execute(
-        "SELECT thread_id, title, created_at, updated_at "
-        "FROM sessions WHERE user_id = ? AND tenant_id = ? AND deleted = 0 "
-        "ORDER BY updated_at DESC LIMIT ?",
-        (user_id, tenant_id, limit),
-    ).fetchall()
+    with _lock:
+        rows = _conn.execute(
+            "SELECT thread_id, title, created_at, updated_at "
+            "FROM sessions WHERE user_id = ? AND tenant_id = ? AND deleted = 0 "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (user_id, tenant_id, limit),
+        ).fetchall()
+        _conn.commit()
     return [dict(r) for r in rows]
 
 
@@ -195,12 +208,14 @@ def get_session_messages(
     tenant_id: str = "default",
 ) -> list[dict[str, Any]]:
     """加载一个会话的所有历史消息。"""
-    rows = _conn.execute(
-        "SELECT m.role, m.content, m.events_json, m.created_at "
-        "FROM messages m JOIN sessions s ON s.thread_id = m.thread_id "
-        "WHERE m.thread_id = ? AND s.user_id = ? AND s.tenant_id = ? AND s.deleted = 0 ORDER BY m.id ASC",
-        (thread_id, user_id, tenant_id),
-    ).fetchall()
+    with _lock:
+        rows = _conn.execute(
+            "SELECT m.role, m.content, m.events_json, m.created_at "
+            "FROM messages m JOIN sessions s ON s.thread_id = m.thread_id "
+            "WHERE m.thread_id = ? AND s.user_id = ? AND s.tenant_id = ? AND s.deleted = 0 ORDER BY m.id ASC",
+            (thread_id, user_id, tenant_id),
+        ).fetchall()
+        _conn.commit()
     return [dict(r) for r in rows]
 
 
@@ -210,11 +225,13 @@ def get_session(
     tenant_id: str = "default",
 ) -> Optional[dict[str, Any]]:
     """获取单个会话摘要。"""
-    row = _conn.execute(
-        "SELECT thread_id, title, created_at, updated_at "
-        "FROM sessions WHERE thread_id = ? AND user_id = ? AND tenant_id = ? AND deleted = 0",
-        (thread_id, user_id, tenant_id),
-    ).fetchone()
+    with _lock:
+        row = _conn.execute(
+            "SELECT thread_id, title, created_at, updated_at "
+            "FROM sessions WHERE thread_id = ? AND user_id = ? AND tenant_id = ? AND deleted = 0",
+            (thread_id, user_id, tenant_id),
+        ).fetchone()
+        _conn.commit()
     return dict(row) if row else None
 
 

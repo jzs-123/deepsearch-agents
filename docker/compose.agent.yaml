@@ -1,0 +1,80 @@
+name: deepsearch-multiworker
+services:
+  postgres:
+    restart: unless-stopped
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: deepsearch
+      POSTGRES_DB: deepsearch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?configure POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deepsearch -d deepsearch"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  redis:
+    restart: unless-stopped
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?configure REDIS_PASSWORD}"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?configure REDIS_PASSWORD}
+  api:
+    restart: unless-stopped
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.agent
+      args:
+        LOCAL_EMBEDDING: ${LOCAL_EMBEDDING:-0}
+    env_file: ../.env
+    environment: &runtime
+      TASK_BACKEND: redis
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      SESSIONS_DATABASE_URL: postgresql://deepsearch:${POSTGRES_PASSWORD}@postgres:5432/deepsearch
+      CHECKPOINT_DATABASE_URL: postgresql://deepsearch:${POSTGRES_PASSWORD}@postgres:5432/deepsearch
+      MEMORY_DATABASE_URL: postgresql+psycopg://deepsearch:${POSTGRES_PASSWORD}@postgres:5432/deepsearch
+      AUTH_ENABLED: "true"
+      AUTH_USERS: ${AUTH_USERS:?configure per-user credentials and tenant identities}
+      MYSQL_HOST: host.docker.internal
+      MYSQL_PORT: ${MYSQL_PORT:-3307}
+      RAG_DATA_DIR: /app/rag_data
+      RUNTIME_STATE_DIR: /app/app/data/runs
+      HF_HOME: /app/model_cache
+    volumes: &workspace
+      - ../app/output:/app/app/output
+      - ../app/updated:/app/app/updated
+      - ../rag_data:/app/rag_data
+      - runtime_data:/app/app/data
+      - model_cache:/app/model_cache
+    ports:
+      - "127.0.0.1:${API_PORT:-8001}:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  worker:
+    restart: unless-stopped
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.agent
+      args:
+        LOCAL_EMBEDDING: ${LOCAL_EMBEDDING:-0}
+    env_file: ../.env
+    environment: *runtime
+    command: ["python", "-m", "app.api.worker"]
+    volumes: *workspace
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+volumes:
+  postgres_data:
+  redis_data:
+  runtime_data:
+  model_cache:

@@ -23,7 +23,7 @@ export function resultAnswer(data: Record<string, unknown>): string | null {
   const output = data.output;
   if (output && typeof output === "object") {
     const value = output as Record<string, unknown>;
-    if (value.schema_version !== "1.0" && value.schema_version !== "2.0") return null;
+    if (value.schema_version !== "1.0" && value.schema_version !== "2.0" && value.schema_version !== "3.0") return null;
     return typeof value.answer === "string" ? value.answer : null;
   }
   return typeof data.result === "string" ? data.result : null;

@@ -2,13 +2,14 @@
 进程内指标与健康检查模块
 
 用线程安全的计数器/计时器统计任务执行情况,提供 Prometheus 文本格式输出。
-适合单实例/教学场景;多副本部署时建议替换为 OpenTelemetry + 指标网关。
+Worker 定期发布快照，API 可输出带 worker_id 的实例指标。
 """
 
 from __future__ import annotations
 
 import threading
 import time
+import json
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -43,24 +44,9 @@ class Metrics:
 
     # ─── 渲染 ──────────────────────────────────────────────
 
-    def render_prometheus(self) -> str:
+    def render_prometheus(self,worker_id=None) -> str:
         """输出 Prometheus 文本格式。"""
-        with self._lock:
-            lines: list[str] = []
-            for name, value in self._counters.items():
-                lines.append(f"# TYPE {name} counter")
-                lines.append(f"{name} {value}")
-            for name, value in self._gauges.items():
-                lines.append(f"# TYPE {name} gauge")
-                lines.append(f"{name} {value}")
-            for name, h in self._hist.items():
-                lines.append(f"# TYPE {name}_seconds summary")
-                lines.append(f"{name}_seconds_count {h['count']}")
-                lines.append(f"{name}_seconds_sum {h['sum']}")
-                if h["count"]:
-                    lines.append(f"{name}_seconds_min {h['min']}")
-                    lines.append(f"{name}_seconds_max {h['max']}")
-            return "\n".join(lines) + ("\n" if lines else "")
+        return render_snapshot(self.snapshot(),worker_id)
 
     def snapshot(self) -> dict:
         """以字典形式返回当前指标,供 /api/health 使用。"""
@@ -73,6 +59,21 @@ class Metrics:
 
 
 metrics = Metrics()
+
+
+def render_snapshot(snapshot,worker_id=None,*,include_types=True):
+    label='{worker_id='+json.dumps(worker_id)+'}' if worker_id else ''
+    lines=[]
+    for kind,metric_type in (('counters','counter'),('gauges','gauge')):
+        for name,value in snapshot.get(kind,{}).items():
+            if include_types: lines.append(f'# TYPE {name} {metric_type}')
+            lines.append(f'{name}{label} {value}')
+    for name,h in snapshot.get('histograms',{}).items():
+        if include_types: lines.append(f'# TYPE {name}_seconds summary')
+        for suffix in ('count','sum','min','max'):
+            if suffix in ('min','max') and not h['count']: continue
+            lines.append(f'{name}_seconds_{suffix}{label} {h[suffix]}')
+    return '\n'.join(lines)+ ('\n' if lines else '')
 
 
 @contextmanager

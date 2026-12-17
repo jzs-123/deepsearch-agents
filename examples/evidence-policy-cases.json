@@ -1,0 +1,890 @@
+{
+  "kind": "synthetic_rule_checks",
+  "as_of": "2026-10-14T12:00:00Z",
+  "cases": [
+    {
+      "id": "current-business-database",
+      "sources": [
+        {
+          "source_id": "db",
+          "type": "database",
+          "title": "模拟库存",
+          "excerpt": "药品A批次B库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "模拟结论",
+        "claims": [
+          {
+            "claim_id": "stock",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "批次B",
+            "quote": "药品A批次B库存500盒",
+            "evidence_ids": [
+              "db"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "stock": "supported"
+      }
+    },
+    {
+      "id": "same-period-primary-conflict",
+      "sources": [
+        {
+          "source_id": "db1",
+          "type": "database",
+          "title": "模拟库存1",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "db2",
+          "type": "database",
+          "title": "模拟库存2",
+          "excerpt": "药品A库存800盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "保留冲突",
+        "claims": [
+          {
+            "claim_id": "first",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "db1"
+            ]
+          },
+          {
+            "claim_id": "second",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "800",
+            "unit": "盒",
+            "quote": "药品A库存800盒",
+            "evidence_ids": [
+              "db2"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "first": "conflict",
+        "second": "conflict"
+      }
+    },
+    {
+      "id": "unknown-reprint",
+      "sources": [
+        {
+          "source_id": "web",
+          "type": "web",
+          "title": "未知转载",
+          "uri": "https://unknown.example/report",
+          "excerpt": "药品A库存500盒",
+          "published_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "未知来源",
+        "claims": [
+          {
+            "claim_id": "unknown",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "web"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "unknown": "unverified"
+      }
+    },
+    {
+      "id": "incorrect-unit",
+      "sources": [
+        {
+          "source_id": "db",
+          "type": "database",
+          "title": "模拟库存",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "错误单位",
+        "claims": [
+          {
+            "claim_id": "unit",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "箱",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "db"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "unit": "unverified"
+      }
+    },
+    {
+      "id": "same-name-different-drug-specifications",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "阿莫西林250mg库存200盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "阿莫西林500mg库存600盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "阿莫西林250mg",
+            "attribute": "库存",
+            "value": "200",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "阿莫西林250mg库存200盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "阿莫西林500mg",
+            "attribute": "库存",
+            "value": "600",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "阿莫西林500mg库存600盒",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "supported",
+        "c1": "supported"
+      }
+    },
+    {
+      "id": "different-business-periods",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存2000盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "2000",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "2026-09-01",
+            "quote": "药品A库存2000盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "2026-10-14",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "supported",
+        "c1": "supported"
+      }
+    },
+    {
+      "id": "timezone-equivalent-primary-conflict",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存200盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "200",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "2026-10-14T12:00:00Z",
+            "quote": "药品A库存200盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "2026-10-14T20:00:00+08:00",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "conflict",
+        "c1": "conflict"
+      }
+    },
+    {
+      "id": "explicit-mass-conversion",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A重量1kg",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A重量1,000g",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "重量",
+            "value": "1",
+            "unit": "kg",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A重量1kg",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "重量",
+            "value": "1,000",
+            "unit": "g",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A重量1,000g",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "supported",
+        "c1": "supported"
+      }
+    },
+    {
+      "id": "unknown-box-conversion",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存50箱",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "50",
+            "unit": "箱",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存50箱",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified",
+        "c1": "unverified"
+      }
+    },
+    {
+      "id": "batch-vs-aggregate-scope",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A全部批次库存2000盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A批次B库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "2000",
+            "unit": "盒",
+            "scope": "全部批次",
+            "observed_at": "",
+            "quote": "药品A全部批次库存2000盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "批次B",
+            "observed_at": "",
+            "quote": "药品A批次B库存500盒",
+            "evidence_ids": [
+              "c1"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "supported",
+        "c1": "supported"
+      }
+    },
+    {
+      "id": "duplicate-reprints-cannot-outvote-database",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        },
+        {
+          "source_id": "c1",
+          "type": "web",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存800盒",
+          "data_updated_at": "2026-10-14",
+          "uri": "https://reprint-0.example/report"
+        },
+        {
+          "source_id": "c2",
+          "type": "web",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存800盒",
+          "data_updated_at": "2026-10-14",
+          "uri": "https://reprint-1.example/report"
+        },
+        {
+          "source_id": "c3",
+          "type": "web",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存800盒",
+          "data_updated_at": "2026-10-14",
+          "uri": "https://reprint-2.example/report"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          },
+          {
+            "claim_id": "c1",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "800",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存800盒",
+            "evidence_ids": [
+              "c1"
+            ]
+          },
+          {
+            "claim_id": "c2",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "800",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存800盒",
+            "evidence_ids": [
+              "c2"
+            ]
+          },
+          {
+            "claim_id": "c3",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "800",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存800盒",
+            "evidence_ids": [
+              "c3"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "selected",
+        "c1": "superseded",
+        "c2": "superseded",
+        "c3": "superseded"
+      }
+    },
+    {
+      "id": "future-policy-not-yet-effective",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "rag",
+          "title": "合成规则样例",
+          "excerpt": "学校放学时间17:30",
+          "data_updated_at": "2026-10-14",
+          "effective_from": "2026-11-01"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "internal_policy",
+            "subject": "学校",
+            "attribute": "放学时间",
+            "value": "17:30",
+            "unit": "",
+            "scope": "",
+            "observed_at": "",
+            "quote": "学校放学时间17:30",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "expired-policy",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "rag",
+          "title": "合成规则样例",
+          "excerpt": "学校放学时间16:30",
+          "data_updated_at": "2026-10-14",
+          "effective_until": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "internal_policy",
+            "subject": "学校",
+            "attribute": "放学时间",
+            "value": "16:30",
+            "unit": "",
+            "scope": "",
+            "observed_at": "",
+            "quote": "学校放学时间16:30",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "unapproved-school-policy",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "rag",
+          "title": "合成规则样例",
+          "excerpt": "学校放学时间17:00",
+          "data_updated_at": "2026-10-14",
+          "document_key": "school-hours",
+          "revision_id": "v2"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "internal_policy",
+            "subject": "学校",
+            "attribute": "放学时间",
+            "value": "17:00",
+            "unit": "",
+            "scope": "",
+            "observed_at": "",
+            "quote": "学校放学时间17:00",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "stale-business-database",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2020-01-01"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "wrong-entity-extraction",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品AB",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "invented-numeric-substring",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "50",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "invented-source-id",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "not-a-real-source"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    },
+    {
+      "id": "invalid-business-time",
+      "sources": [
+        {
+          "source_id": "c0",
+          "type": "database",
+          "title": "合成规则样例",
+          "excerpt": "药品A库存500盒",
+          "data_updated_at": "2026-10-14"
+        }
+      ],
+      "result": {
+        "status": "success",
+        "answer": "合成规则样例",
+        "claims": [
+          {
+            "claim_id": "c0",
+            "domain": "inventory",
+            "subject": "药品A",
+            "attribute": "库存",
+            "value": "500",
+            "unit": "盒",
+            "scope": "",
+            "observed_at": "上个月",
+            "quote": "药品A库存500盒",
+            "evidence_ids": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "c0": "unverified"
+      }
+    }
+  ]
+}

@@ -170,6 +170,27 @@ class DatabaseRun:
     row_count: int = 0
     status: str = "failed"
     response_mode: str = "table"
+    restore_path: Path | None = None
+
+    def restore(self):
+        if self.restore_path and self.restore_path.is_file():
+            saved = json.loads(self.restore_path.read_text(encoding="utf-8"))
+            if saved.get("question") != self.question:
+                raise ValueError("数据库恢复记录与原始需求不一致")
+            for key in ("result", "answer", "artifact", "row_count", "status", "response_mode"):
+                setattr(self, key, saved[key])
+
+    def persist(self):
+        if self.restore_path and self.result:
+            from app.api.task_store import worker_write_guard, WorkerOwnershipLost
+            try:
+                with worker_write_guard():
+                    data = {key: getattr(self, key) for key in ("question", "result", "answer", "artifact", "row_count", "status", "response_mode")}
+                    temporary = self.restore_path.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    temporary.replace(self.restore_path)
+            except WorkerOwnershipLost:
+                return
 
 
 database_run: ContextVar[DatabaseRun | None] = ContextVar("database_run", default=None)
@@ -188,10 +209,12 @@ def _result_files(scope, sql, columns, rows, truncated):
     if not session_dir:
         raise ValueError("缺少会话目录，无法保存数据库结果")
     filename = f"database-{uuid.uuid4().hex[:8]}.csv"
-    with (Path(session_dir) / filename).open("w", encoding="utf-8-sig", newline="") as output:
-        writer = csv.writer(output)
-        writer.writerow(columns)
-        writer.writerows(rows)
+    from app.api.task_store import worker_write_guard
+    with worker_write_guard():
+        with (Path(session_dir) / filename).open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(columns)
+            writer.writerows(rows)
     scope.artifact = filename
     scope.row_count = len(rows)
     scope.status = "partial" if truncated else "success"
@@ -204,8 +227,13 @@ def _result_files(scope, sql, columns, rows, truncated):
 
     count = f"查询返回 {len(rows)} 条记录。" if not truncated else f"结果超过 10000 条，仅导出前 {len(rows)} 条，尚未核验总数。请缩小筛选范围。"
     scope.answer = count + "\n\n" + table(rows) + f"\n\n已导出结果：`{filename}`。"
+    from app.agent.evidence import register_source
+    from datetime import datetime, timezone
+    source = register_source("database",filename,"数据库查询原始结果",count+"\n"+table(rows[:10]),
+        locator=sql, observed_at=datetime.now(timezone.utc).isoformat())
     return json.dumps({"status": scope.status, "row_count": len(rows), "truncated": truncated,
         "sql": sql, "columns": columns, "artifact": filename,
+        "source_id": source.source_id,
         "preview": table(rows[:10]), "preview_rows": min(10, len(rows)),
         "instruction": "查询已完成。预览不是全部数据；完整数据在 CSV 文件中，不要重新查询剩余记录或重数预览。使用核验条数，引用现有文件。"}, ensure_ascii=False)
 
@@ -249,4 +277,5 @@ async def run_database_query(state):
             except Exception as exc:
                 scope.answer = f"数据库查询失败：{exc}"
                 scope.result = json.dumps({"status": "failed", "error": str(exc), "instruction": "本次查询已停止，不要反复委派或声称查到数据。"}, ensure_ascii=False)
+            scope.persist()
     return {"messages": [AIMessage(content=scope.result)]}

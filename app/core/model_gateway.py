@@ -1,0 +1,290 @@
+"""所有 OpenAI 兼容客户端共用的请求边界：配额、预算、有限重试和熔断。"""
+
+import asyncio
+import json
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse
+
+import httpx
+
+from app.agent.runtime import BudgetExceeded, execution, branch_state
+from app.core.config import settings
+from app.observability.metrics import metrics
+from app.security.auth import get_identity_context
+
+
+class RateLimitExceeded(RuntimeError):
+    pass
+
+
+class CircuitOpen(RuntimeError):
+    pass
+
+
+class LocalGate:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = defaultdict(int)
+        self.users = defaultdict(int)
+        self.tenants = defaultdict(int)
+        self.windows = defaultdict(deque)
+
+    def acquire(self, provider, user, tokens, lease):
+        with self.lock:
+            now = time.monotonic()
+            window = self.windows[provider]
+            while window and now - window[0][0] >= 60:
+                window.popleft()
+            if (self.active[provider] >= settings.llm_max_concurrent
+                    or self.users[provider, user] >= settings.llm_max_concurrent_per_user
+                    or self.tenants[provider, user[0]] >= settings.llm_max_concurrent_per_tenant
+                    or len(window) >= settings.llm_requests_per_minute
+                    or sum(entry[1] for entry in window) + tokens > settings.llm_tokens_per_minute):
+                return False
+            self.active[provider] += 1
+            self.users[provider, user] += 1
+            self.tenants[provider, user[0]] += 1
+            window.append((now, tokens))
+            return True
+
+    def release(self, provider, user, lease):
+        with self.lock:
+            self.active[provider] -= 1
+            self.users[provider, user] -= 1
+            self.tenants[provider, user[0]] -= 1
+
+
+gate = LocalGate()
+_breakers = {}
+_breaker_lock = threading.Lock()
+
+
+def circuit_enter(provider):
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import circuit_enter as enter
+        if not enter(provider):
+            raise CircuitOpen("外部服务熔断中，请稍后重试")
+        return
+    with _breaker_lock:
+        state = _breakers.setdefault(provider, {"failures": 0, "until": 0, "probe": False})
+        if state["until"]:
+            if time.monotonic() < state["until"] or state["probe"]:
+                metrics.incr("dependency_circuit_rejected")
+                raise CircuitOpen("外部服务熔断中，请稍后重试")
+            state["probe"] = True
+
+
+def circuit_finish(provider, failed):
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import circuit_finish as finish
+        finish(provider, failed)
+        return
+    with _breaker_lock:
+        state = _breakers.setdefault(provider, {"failures": 0, "until": 0, "probe": False})
+        state["probe"] = False
+        if failed is None:
+            return
+        state["failures"] = state["failures"] + 1 if failed else 0
+        if state["failures"] >= settings.circuit_failure_threshold:
+            state["until"] = time.monotonic() + settings.circuit_cooldown_seconds
+            metrics.incr("dependency_circuit_opened")
+        elif not failed:
+            state["until"] = 0
+
+
+def remaining():
+    scope = execution.get()
+    duration=scope.remaining() if scope else settings.agent_timeout_seconds
+    branch=branch_state.get()
+    if branch:
+        return 0 if branch['closed'] else max(0,min(duration,branch['deadline']-time.monotonic()))
+    return duration
+
+
+def prepare(request):
+    # 只改模型调用的预算字段，不读取/打印 Authorization 或业务正文。
+    data = json.loads(request.content)
+    output_key = "max_completion_tokens" if "max_completion_tokens" in data else "max_tokens"
+    if "messages" in data:
+        data[output_key] = min(data.get(output_key) or settings.llm_max_output_tokens, settings.llm_max_output_tokens)
+        request = httpx.Request(request.method, request.url,
+            headers={k: v for k, v in request.headers.items() if k.lower() != "content-length"},
+            json=data, extensions=request.extensions)
+    # 保守按 UTF-8 字节预留；不是把字符数冒充真实 tokenizer 用量。
+    tokens = len(request.content) + data.get(output_key, 0) + 32
+    if tokens > settings.llm_tokens_per_minute:
+        raise RateLimitExceeded("单次请求超过 Token 配额，请缩小上下文")
+    identity = get_identity_context()
+    user = (identity.tenant_id, identity.user_id) if identity else ("default", "anonymous")
+    return request, urlparse(str(request.url)).netloc, user, tokens
+
+
+def charge(request, output_tokens=0):
+    scope = execution.get()
+    if scope:
+        scope.charge(request, output_tokens)
+    if remaining() <= 0:
+        raise TimeoutError("任务期限已到")
+    metrics.incr("model_request_attempts")
+
+
+def request_gate():
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import RedisGate
+        return RedisGate()
+    return gate
+
+
+def fallback_request(request):
+    if not settings.llm_fallback_model:
+        return request
+    data = json.loads(request.content)
+    if "messages" not in data:
+        return request
+    data["model"] = settings.llm_fallback_model
+    return httpx.Request(request.method,request.url,
+        headers={key:value for key,value in request.headers.items() if key.lower()!='content-length'},
+        json=data,extensions=request.extensions)
+
+
+def set_timeout(request):
+    duration = min(settings.llm_request_timeout_seconds, remaining())
+    if duration <= 0:
+        raise TimeoutError("任务期限已到")
+    request.extensions["timeout"] = {"connect": min(settings.llm_connect_timeout_seconds, duration),
+        "read": duration, "write": duration, "pool": min(settings.llm_queue_timeout_seconds, duration)}
+
+
+def retry_delay(response, attempt):
+    header = response.headers.get("Retry-After", "") if response is not None else ""
+    try:
+        delay = float(header)
+    except ValueError:
+        try:
+            delay = (parsedate_to_datetime(header)-datetime.now(timezone.utc)).total_seconds()
+        except (ValueError,TypeError):
+            delay = min(4, 0.5 * 2 ** attempt) * (0.75 + 0.25 * (uuid.uuid4().int % 1000) / 1000)
+    return max(0, min(delay, remaining()))
+
+
+_TRANSIENT = {408, 409, 429}
+
+
+class GovernedTransport(httpx.BaseTransport):
+    def __init__(self, transport=None):
+        self.transport = transport or httpx.HTTPTransport(retries=0)
+
+    def handle_request(self, request):
+        request, provider, user, tokens = prepare(request)
+        for attempt in range(settings.llm_retry_attempts + 1):
+            limiter = request_gate()
+            lease = uuid.uuid4().hex
+            queue_started = time.monotonic()
+            end = time.monotonic() + min(settings.llm_queue_timeout_seconds, remaining())
+            while not limiter.acquire(provider, user, tokens, lease):
+                if time.monotonic() >= end:
+                    raise RateLimitExceeded("模型请求等待已超时")
+                time.sleep(0.02)
+            metrics.observe('model_queue_wait',time.monotonic()-queue_started)
+            request_started = time.monotonic()
+            response = None
+            failed = None
+            entered = False
+            try:
+                circuit_enter(provider)
+                entered = True
+                data = json.loads(request.content)
+                charge(tokens, data.get("max_completion_tokens",data.get("max_tokens",0)))
+                set_timeout(request)
+                response = self.transport.handle_request(request)
+                response.read()
+                failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
+            except httpx.TransportError:
+                failed = True
+                if attempt >= settings.llm_retry_attempts:
+                    raise
+            finally:
+                metrics.observe('model_request',time.monotonic()-request_started)
+                limiter.release(provider, user, lease)
+                if entered:
+                    circuit_finish(provider, failed)
+            if not failed or attempt >= settings.llm_retry_attempts:
+                return response
+            metrics.incr("model_retries")
+            delay = retry_delay(response, attempt)
+            if response is not None:
+                response.close()
+            time.sleep(delay)
+            request = fallback_request(request)
+
+    def close(self):
+        self.transport.close()
+
+
+class GovernedAsyncTransport(httpx.AsyncBaseTransport):
+    def __init__(self, transport=None):
+        self.transport = transport or httpx.AsyncHTTPTransport(retries=0)
+
+    async def handle_async_request(self, request):
+        request, provider, user, tokens = prepare(request)
+        for attempt in range(settings.llm_retry_attempts + 1):
+            limiter = request_gate()
+            lease = uuid.uuid4().hex
+            queue_started = time.monotonic()
+            end = time.monotonic() + min(settings.llm_queue_timeout_seconds, remaining())
+            while not limiter.acquire(provider, user, tokens, lease):
+                if time.monotonic() >= end:
+                    raise RateLimitExceeded("模型请求等待已超时")
+                await asyncio.sleep(0.02)
+            metrics.observe('model_queue_wait',time.monotonic()-queue_started)
+            request_started = time.monotonic()
+            response = None
+            failed = None
+            entered = False
+            try:
+                circuit_enter(provider)
+                entered = True
+                data = json.loads(request.content)
+                charge(tokens, data.get("max_completion_tokens",data.get("max_tokens",0)))
+                set_timeout(request)
+                async with asyncio.timeout(min(settings.llm_request_timeout_seconds, remaining())):
+                    response = await self.transport.handle_async_request(request)
+                    await response.aread()
+                failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
+            except TimeoutError:
+                failed = True
+                if attempt >= settings.llm_retry_attempts:
+                    raise
+            except httpx.TransportError:
+                failed = True
+                if attempt >= settings.llm_retry_attempts:
+                    raise
+            finally:
+                metrics.observe('model_request',time.monotonic()-request_started)
+                limiter.release(provider, user, lease)
+                if entered:
+                    circuit_finish(provider, failed)
+            if not failed or attempt >= settings.llm_retry_attempts:
+                return response
+            metrics.incr("model_retries")
+            delay = retry_delay(response, attempt)
+            if response is not None:
+                await response.aclose()
+            await asyncio.sleep(delay)
+            request = fallback_request(request)
+
+    async def aclose(self):
+        await self.transport.aclose()
+
+
+def sync_client():
+    return httpx.Client(transport=GovernedTransport(), timeout=settings.llm_request_timeout_seconds)
+
+
+def async_client():
+    return httpx.AsyncClient(transport=GovernedAsyncTransport(), timeout=settings.llm_request_timeout_seconds)

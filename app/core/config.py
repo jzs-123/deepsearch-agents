@@ -11,7 +11,9 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 当前文件位于 app/core/config.py,parents[2] 即项目根目录
@@ -26,6 +28,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     # ─── 运行环境 ──────────────────────────────────────────
@@ -159,9 +162,69 @@ class Settings(BaseSettings):
     agent_recursion_limit: int = 60
     rate_limit_per_minute: int = 60
 
+    # 执行与请求预算：HTTP 超时不能替代任务的墙钟期限。
+    agent_timeout_seconds: float = Field(240, gt=0)
+    subagent_timeout_seconds: float = Field(90, gt=0)
+    agent_max_parallel_subagents: int = Field(3, gt=0)
+    agent_max_subagent_calls: int = Field(12, gt=0)
+    agent_max_tool_calls: int = Field(80, gt=0)
+    agent_max_model_calls: int = Field(40, gt=0)
+    agent_max_tokens: int = Field(400000, gt=0)
+    agent_required_sources: list[str] = []
+    agent_max_evidence_rechecks: int = Field(1,ge=0,le=1)
+    llm_max_concurrent: int = Field(8, gt=0)
+    llm_max_concurrent_per_user: int = Field(2, gt=0)
+    llm_max_concurrent_per_tenant: int = Field(4, gt=0)
+    llm_requests_per_minute: int = Field(60, gt=0)
+    llm_tokens_per_minute: int = Field(200000, gt=0)
+    llm_queue_timeout_seconds: float = Field(15, gt=0)
+    llm_request_timeout_seconds: float = Field(45, gt=0)
+    llm_connect_timeout_seconds: float = Field(10, gt=0)
+    llm_max_output_tokens: int = Field(4096, gt=0)
+    llm_retry_attempts: int = Field(1, ge=0, le=3)
+    circuit_failure_threshold: int = Field(5, gt=0)
+    circuit_cooldown_seconds: float = Field(30, gt=0)
+    task_backend: Literal["local", "redis"] = "local"
+    redis_url: str = ""
+    sessions_database_url: str = ""  # PostgreSQL URL；空值使用原 SQLite
+    memory_database_url: str = ""
+    checkpoint_database_url: str = ""
+    checkpoint_sqlite_path: str = str(PROJECT_ROOT / "app" / "data" / "checkpoints.db")
+    task_queue_capacity: int = Field(200, gt=0)
+    task_queue_ttl_seconds: int = Field(600, gt=0)
+    worker_concurrency: int = Field(4, gt=0)
+    worker_lease_seconds: int = Field(30, ge=3)
+    task_max_deliveries: int = Field(2, gt=0)
+    source_authorities: dict[str, dict[str, list[str]]] = {}
+    freshness_half_life_days: dict[str, float] = {"news":30,"inventory":1,"internal_policy":0,"general":0}
+    rag_time_policy_enabled: bool = True
+    runtime_state_dir: str = str(PROJECT_ROOT / "app" / "data" / "runs")
+    agent_max_cost_usd: float = Field(0, ge=0)  # 0：不开启费用上限
+    llm_input_usd_per_million: float | None = Field(None, ge=0)
+    llm_output_usd_per_million: float | None = Field(None, ge=0)
+    llm_fallback_model: str = ""  # 仅同一已配置供应商，默认不切换
+
     # ─── 日志 ─────────────────────────────────────────────
     log_level: str = "INFO"
     log_format: str = "text"  # text | json
+
+    @model_validator(mode="after")
+    def validate_runtime(self):
+        if self.task_backend == "redis":
+            if not (self.redis_url.startswith(("redis://", "rediss://"))
+                    and self.sessions_database_url.startswith("postgresql://")
+                    and self.checkpoint_database_url.startswith("postgresql://")
+                    and self.memory_database_url.startswith("postgresql+psycopg://")):
+                raise ValueError("Redis 多 Worker 模式须同时配置 Redis、PostgreSQL 会话/checkpoint 和共享记忆 URL")
+            if not self.auth_enabled or not self.auth_users:
+                raise ValueError("多 Worker 模式须开启鉴权并配置 AUTH_USERS 的用户/租户映射")
+            if self.rag_vectorstore == 'qdrant' and not self.rag_qdrant_url:
+                raise ValueError("多 Worker 的 Qdrant 须使用远程服务 URL，不能共用嵌入式存储")
+        if self.agent_max_cost_usd and (self.llm_input_usd_per_million is None or self.llm_output_usd_per_million is None):
+            raise ValueError("费用上限须同时配置输入和输出单价")
+        if any(value < 0 for value in self.freshness_half_life_days.values()):
+            raise ValueError("时效半衰期不能为负数")
+        return self
 
     @property
     def llm_model(self) -> str:

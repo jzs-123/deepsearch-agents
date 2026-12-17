@@ -38,6 +38,7 @@ from pydantic import BaseModel
 
 from app.agent.main_agent import run_deep_agent
 from app.agent.result import AgentResult, StructuredResultError
+from app.agent.runtime import error_code as dependency_error_code
 from langgraph.errors import GraphRecursionError
 from app.api.access import claim_session, require_session, resolve_owned_output_path, task_key
 from app.api.knowledge_bases import (
@@ -78,7 +79,8 @@ async def lifespan(_app: FastAPI):
     _shutting_down = False
     loop = asyncio.get_running_loop()
     manager.set_loop(loop)
-    task_store.interrupt_unfinished()
+    if settings.task_backend == "local":
+        task_store.interrupt_unfinished()
     logger.info("服务启动,绑定事件循环: %s", id(loop))
     try:
         yield
@@ -88,7 +90,8 @@ async def lifespan(_app: FastAPI):
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
-        task_store.interrupt_unfinished()
+        if settings.task_backend == "local":
+            task_store.interrupt_unfinished()
         manager.loop = None
         logger.info("服务关闭")
 
@@ -254,12 +257,16 @@ def _report_status(task_id, thread_id, status, **fields):
                   {"status": status, **fields}, thread_id=thread_id)
 
 
-async def _run_task_safely(query: str, thread_id: str, identity: Identity, task_id: str) -> None:
+async def _run_task_safely(query: str, thread_id: str, identity: Identity, task_id: str, *, resume=False) -> None:
     """落盘后才报告终态；信号量由完成回调释放，覆盖启动前取消。"""
     token = task_store.current_task_id.set(task_id)
     try:
         _report_status(task_id, thread_id, "running")
-        result = await run_deep_agent(query, thread_id, identity=identity)
+        if resume:
+            from app.agent.main_agent import resume_deep_agent
+            result = await resume_deep_agent(query, thread_id, identity=identity)
+        else:
+            result = await run_deep_agent(query, thread_id, identity=identity)
         snapshot = task_store.get_task(task_id, identity)
         if snapshot and snapshot["status"] == "cancelling":
             _report_status(task_id, thread_id, "cancelled")
@@ -273,7 +280,8 @@ async def _run_task_safely(query: str, thread_id: str, identity: Identity, task_
             else:
                 _report_status(task_id, thread_id, "succeeded", result=output.answer, output=output.model_dump())
     except asyncio.CancelledError:
-        if _shutting_down:
+        interrupted = task_store.worker_interruption.get()
+        if _shutting_down or (interrupted and interrupted.is_set()):
             _report_status(task_id, thread_id, "interrupted", error_code="SERVICE_SHUTDOWN",
                            error_message="服务停止，任务已中断，请重新提交")
         else:
@@ -282,13 +290,16 @@ async def _run_task_safely(query: str, thread_id: str, identity: Identity, task_
         raise
     except Exception as exc:
         logger.exception("任务执行失败 task_id=%s", task_id)
-        timed_out = isinstance(exc, TimeoutError)
+        timed_out = dependency_error_code(exc) == "EXECUTION_TIMEOUT"
         code = "EXECUTION_TIMEOUT" if timed_out else "AGENT_EXECUTION_FAILED"
         message = "任务执行超时，请稍后重试" if timed_out else "任务执行失败，请稍后重试"
         if isinstance(exc, StructuredResultError):
             code, message = "INVALID_AGENT_RESULT", "回答格式校验失败，请重新提交任务"
         elif isinstance(exc, GraphRecursionError):
             code, message = "AGENT_STEP_LIMIT", "任务达到执行步数上限，请缩小问题范围"
+        elif dependency_error_code(exc) in ("EXECUTION_BUDGET", "UPSTREAM_RATE_LIMIT", "UPSTREAM_AUTH", "DEPENDENCY_UNAVAILABLE", "DEPENDENCY_CONNECTION", "INVALID_REQUEST"):
+            code = dependency_error_code(exc)
+            message = "执行预算已用尽" if code == "EXECUTION_BUDGET" else "外部服务暂不可用，请检查服务配置或稍后重试"
         _report_status(task_id, thread_id, "failed",
                        error_code=code, error_message=message)
     finally:
@@ -324,6 +335,32 @@ async def run_task(request: TaskRequest, http_request: Request):
     thread_id = claim_session(request.thread_id or str(uuid.uuid4()), identity)
     key = task_key(thread_id, identity)
 
+    if settings.task_backend == "redis":
+        from app.api.broker import enqueue, session_lock
+        try:
+            with session_lock(thread_id):
+                previous = task_store.latest_task(thread_id, identity)
+                if previous and previous["status"] not in task_store.TERMINAL:
+                    raise HTTPException(status_code=409, detail="当前会话已有任务，请先等待或取消")
+                task_id = task_store.create_task(thread_id, identity, request.query)
+                try:
+                    enqueue(task_id, identity)
+                except OverflowError:
+                    task_store.transition(task_id, "failed", error_code="QUEUE_FULL", error_message="任务队列已满")
+                    raise
+                except Exception:
+                    # 网络错误可能发生在 Redis 已写入之后，不能把正在消费的任务误标失败。
+                    # Worker 根据持久 queued 行补入队，调用方仍可用原 task_id 追踪。
+                    return JSONResponse(status_code=202,content={"status":"queued","thread_id":thread_id,
+                        "task_id":task_id,"queue_confirmed":False})
+        except OverflowError as exc:
+            raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After":"5"}) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="任务队列暂不可用，请稍后重试") from exc
+        return {"status":"queued", "thread_id":thread_id, "task_id":task_id}
+
     async with _task_submit_locks[thread_id]:
         old_task = active_tasks.get(key)
         if old_task and not old_task.done():
@@ -351,6 +388,13 @@ async def cancel_task(thread_id: str, http_request: Request):
     identity = _resolve_identity(http_request.headers)
     require_session(thread_id, identity)
     key = task_key(thread_id, identity)
+    if settings.task_backend == "redis":
+        snapshot = task_store.latest_task(thread_id, identity)
+        if not snapshot or snapshot["status"] in task_store.TERMINAL:
+            raise HTTPException(status_code=404, detail="任务不存在或已结束")
+        if snapshot["status"] != "cancelling":
+            task_store.transition(snapshot["task_id"], "cancelling")
+        return {"status":"cancelling", "thread_id":thread_id, "task_id":snapshot["task_id"]}
     task = active_tasks.get(key)
     if not task or task.done():
         active_tasks.pop(key, None)
@@ -377,6 +421,61 @@ async def task_snapshot(task_id: str, http_request: Request):
     if not snapshot:
         raise HTTPException(status_code=404, detail="任务不存在或无权访问")
     return snapshot
+
+
+@app.post("/api/tasks/{task_id}/resume")
+async def resume_task(task_id: str, http_request: Request):
+    identity = _resolve_identity(http_request.headers)
+    snapshot = task_store.get_task(task_id, identity)
+    if not snapshot:
+        raise HTTPException(status_code=404, detail="任务不存在或无权访问")
+    if snapshot["status"] not in {"failed", "interrupted"}:
+        raise HTTPException(status_code=409, detail="只有失败或中断任务可以恢复")
+    latest = task_store.latest_task(snapshot["thread_id"],identity)
+    if not latest or latest["task_id"] != task_id:
+        raise HTTPException(status_code=409, detail="会话已有后续任务，不能恢复旧执行")
+    from app.agent.checkpoints import checkpoint_saver, execution_id
+    async with checkpoint_saver() as saver:
+        config = {"configurable":{"thread_id":execution_id(task_id,identity),"__pregel_checkpointer":saver}}
+        checkpoint = await saver.aget_tuple(config)
+        if not checkpoint:
+            raise HTTPException(status_code=409, detail="没有执行快照，请重新提交任务")
+        from app.agent.main_agent import validate_resume
+        try:
+            await validate_resume(config)
+        except StructuredResultError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if settings.task_backend == "redis":
+        from app.api.broker import enqueue, session_lock, redis_client
+        try:
+            with session_lock(snapshot["thread_id"]):
+                latest = task_store.latest_task(snapshot["thread_id"],identity)
+                if not latest or latest['task_id'] != task_id:
+                    raise HTTPException(status_code=409,detail='会话已有后续任务')
+                task_store.prepare_resume(task_id, identity)
+                try:
+                    redis_client().delete(f"deepsearch:enqueued:{task_id}")
+                    enqueue(task_id, identity, resume=True)
+                except OverflowError:
+                    task_store.transition(task_id,'failed',error_code='QUEUE_UNAVAILABLE',error_message='恢复任务未入队，请稍后重试')
+                    raise
+                except Exception:
+                    return JSONResponse(status_code=202,content={"status":"queued","thread_id":snapshot['thread_id'],
+                        "task_id":task_id,"queue_confirmed":False})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503,detail='恢复队列暂不可用') from exc
+        return {"status":"queued", "task_id":task_id, "thread_id":snapshot["thread_id"]}
+    if _task_semaphore.locked():
+        raise HTTPException(status_code=429, detail="并发任务数已达上限", headers={"Retry-After":"5"})
+    task_store.prepare_resume(task_id, identity)
+    await _task_semaphore.acquire()
+    key = task_key(snapshot["thread_id"],identity)
+    task = asyncio.create_task(_run_task_safely(snapshot["query"],snapshot["thread_id"],identity,task_id,resume=True))
+    active_tasks[key] = task
+    task.add_done_callback(lambda finished: _task_done(key,finished,task_id,identity))
+    return {"status":"started", "task_id":task_id, "thread_id":snapshot["thread_id"]}
 
 
 @app.get("/api/tasks/{task_id}/events")
@@ -466,17 +565,19 @@ async def ingest_knowledge_base(
         async with _kb_ingest_locks[str(config.kb_dir(safe_kb))]:
             def run_ingest():
                 from app.rag.pipeline import clear_pipeline_cache, get_pipeline
-
-                pipeline = get_pipeline(kb=safe_kb, config=config, create=True)
-                source = batch_dir / safe_names[0] if len(safe_names) == 1 else batch_dir
-                report = pipeline.ingest(
-                    source,
-                    document_key=document_key.strip() or None,
-                    revision_id=revision_id.strip() or None,
-                    effective_from=effective_from.strip() or None,
-                )
-                clear_pipeline_cache()
-                return report.to_dict()
+                from app.rag.locking import knowledge_lock
+                with knowledge_lock(config.kb_dir(safe_kb)):
+                    clear_pipeline_cache()
+                    pipeline = get_pipeline(kb=safe_kb, config=config, create=True)
+                    source = batch_dir / safe_names[0] if len(safe_names) == 1 else batch_dir
+                    report = pipeline.ingest(
+                        source,
+                        document_key=document_key.strip() or None,
+                        revision_id=revision_id.strip() or None,
+                        effective_from=effective_from.strip() or None,
+                    )
+                    clear_pipeline_cache()
+                    return report.to_dict()
 
             report = await asyncio.to_thread(run_ingest)
         return {"status": "indexed", "report": report}
@@ -576,6 +677,10 @@ async def remove_session(thread_id: str, http_request: Request):
     identity = _resolve_identity(http_request.headers)
     require_session(thread_id, identity)
     key = task_key(thread_id, identity)
+    if settings.task_backend == 'redis':
+        snapshot = task_store.latest_task(thread_id,identity)
+        if snapshot and snapshot['status'] not in task_store.TERMINAL:
+            raise HTTPException(status_code=409,detail='请先取消正在执行的任务，结束后再删除会话')
     try:
         task = active_tasks.get(key)
         if task and not task.done():
@@ -617,7 +722,20 @@ async def get_metrics():
     """Prometheus 文本格式指标。"""
     from fastapi.responses import Response
 
-    return Response(content=metrics.render_prometheus(), media_type="text/plain; charset=utf-8")
+    from app.observability.metrics import render_snapshot
+    content=metrics.render_prometheus()
+    if settings.task_backend=='redis':
+        from app.api import broker
+        try:
+            snapshots=await asyncio.to_thread(broker.worker_metrics)
+        except Exception:
+            content+='worker_metrics_available 0\n'
+        else:
+            content+='worker_metrics_available 1\n'
+            content+=f'workers_live {len(snapshots)}\n'
+            for key,snapshot in snapshots.items():
+                content+=render_snapshot(snapshot,key,include_types=False)
+    return Response(content=content, media_type="text/plain; charset=utf-8")
 
 
 # ─── WebSocket ────────────────────────────────────────────────
@@ -635,6 +753,21 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     logger.info("建立 WebSocket 连接: %s", thread_id)
     await manager.connect(websocket, thread_id)
 
+    relay = None
+    if settings.task_backend == "redis":
+        async def forward_events():
+            import redis.asyncio as redis
+            client = redis.Redis.from_url(settings.redis_url,decode_responses=True)
+            try:
+                async with client.pubsub() as subscription:
+                    await subscription.subscribe(f"deepsearch:events:{thread_id}")
+                    async for event in subscription.listen():
+                        if event["type"] == "message":
+                            await websocket.send_text(event["data"])
+            finally:
+                await client.aclose()
+        relay = asyncio.create_task(forward_events())
+
     try:
         while True:
             data = await websocket.receive_text()
@@ -645,6 +778,10 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     except Exception as e:
         logger.warning("WebSocket 连接异常: %s", e)
         manager.disconnect(websocket, thread_id)
+    finally:
+        if relay:
+            relay.cancel()
+            await asyncio.gather(relay,return_exceptions=True)
 
 
 if __name__ == "__main__":

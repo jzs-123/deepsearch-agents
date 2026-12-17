@@ -66,8 +66,10 @@ class ChatClient:
                 from openai import OpenAI
             except ImportError as exc:  # pragma: no cover
                 raise RuntimeError("缺少 openai 依赖,请执行: pip install openai") from exc
+            from app.core.model_gateway import sync_client
             self._client = OpenAI(
-                api_key=self.api_key, base_url=self.base_url or None, timeout=self.timeout
+                api_key=self.api_key, base_url=self.base_url or None, timeout=self.timeout,
+                max_retries=0, http_client=sync_client(),
             )
         return self._client
 
@@ -211,6 +213,7 @@ class AnswerGenerator:
             {
                 "index": idx,
                 "source": item.chunk.source,
+                "metadata": item.chunk.metadata,
                 "chunk_index": item.chunk.chunk_index,
                 "heading": item.chunk.heading,
                 "score": round(item.score, 4),

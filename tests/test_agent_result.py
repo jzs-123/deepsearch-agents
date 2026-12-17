@@ -22,7 +22,12 @@ def test_invalid_result_is_rejected(payload):
 def test_result_roundtrips_through_json(status):
     result = AgentResult(status=status, answer="answer")
     assert AgentResult.model_validate_json(result.model_dump_json()) == result
-    assert result.schema_version == "2.0"
+    assert result.schema_version == "3.0"
+
+
+def test_legacy_v2_result_remains_readable():
+    result = AgentResult.model_validate({"schema_version":"2.0","status":"success","answer":"legacy"})
+    assert result.answer == "legacy" and result.claims == []
 
 
 def test_markdown_wrapped_json_is_not_a_valid_result():

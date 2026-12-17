@@ -62,3 +62,29 @@ def test_deleted_session_hides_task_and_events_owner(task_db):
     history.delete_session("thread", "alice", "a")
     assert task_store.get_task(task_id, owner) is None
     assert task_store.latest_task("thread", owner) is None
+
+
+def test_queue_failure_is_terminal_and_worker_takeover_fences_stale_writes(task_db):
+    _, owner = task_db
+    expired = task_store.create_task('thread',owner,'expired')
+    task_store.transition(expired,'failed',error_code='QUEUE_EXPIRED')
+    assert task_store.get_task(expired,owner)['error_code']=='QUEUE_EXPIRED'
+    task = task_store.create_task('thread',owner,'resume')
+    assert task_store.claim_worker(task,'old')
+    assert not task_store.claim_worker(task,'duplicate')
+    task_store.transition(task,'running')
+    assert task_store.claim_worker(task,'new',recovery=True)
+    task_token=task_store.current_task_id.set(task)
+    worker_token=task_store.current_worker_id.set('old')
+    try:
+        with pytest.raises(task_store.WorkerOwnershipLost): task_store.transition(task,'succeeded')
+        with pytest.raises(task_store.WorkerOwnershipLost): task_store.append_event(task,{'event':'stale'})
+        task_store.current_worker_id.set('new')
+        task_store.transition(task,'interrupted')
+        task_store.prepare_resume(task,owner,worker_id='new')
+        task_store.transition(task,'running')
+        task_store.transition(task,'succeeded')
+        assert task_store.get_task(task,owner)['status']=='succeeded'
+    finally:
+        task_store.current_worker_id.reset(worker_token)
+        task_store.current_task_id.reset(task_token)
