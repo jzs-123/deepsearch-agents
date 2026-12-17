@@ -26,6 +26,10 @@ class CircuitOpen(RuntimeError):
     pass
 
 
+class _TaskDeadlineExceeded(TimeoutError):
+    """任务自身墙钟期限到期，不应计入上游供应商熔断失败。"""
+
+
 class LocalGate:
     def __init__(self):
         self.lock = threading.Lock()
@@ -68,6 +72,7 @@ def circuit_enter(provider):
     if settings.task_backend == "redis":
         from app.core.distributed_gate import circuit_enter as enter
         if not enter(provider):
+            metrics.incr("dependency_circuit_rejected")
             raise CircuitOpen("外部服务熔断中，请稍后重试")
         return
     with _breaker_lock:
@@ -97,26 +102,58 @@ def circuit_finish(provider, failed):
             state["until"] = 0
 
 
+async def async_circuit_enter(provider):
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import async_circuit_enter as enter
+        if not await enter(provider):
+            metrics.incr("dependency_circuit_rejected")
+            raise CircuitOpen("外部服务熔断中，请稍后重试")
+        return
+    circuit_enter(provider)
+
+
+async def async_circuit_finish(provider, failed):
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import async_circuit_finish as finish
+        await finish(provider, failed)
+        return
+    circuit_finish(provider, failed)
+
+
 def remaining():
     scope = execution.get()
-    duration=scope.remaining() if scope else settings.agent_timeout_seconds
-    branch=branch_state.get()
+    duration = scope.remaining() if scope else settings.agent_timeout_seconds
+    branch = branch_state.get()
     if branch:
-        return 0 if branch['closed'] else max(0,min(duration,branch['deadline']-time.monotonic()))
+        return 0 if branch['closed'] else max(0, min(duration, branch['deadline'] - time.monotonic()))
     return duration
+
+
+def _parse_json_body(request) -> dict:
+    if not request.content:
+        return {}
+    try:
+        parsed = json.loads(request.content)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def prepare(request):
     # 只改模型调用的预算字段，不读取/打印 Authorization 或业务正文。
-    data = json.loads(request.content)
+    data = _parse_json_body(request)
     output_key = "max_completion_tokens" if "max_completion_tokens" in data else "max_tokens"
     if "messages" in data:
         data[output_key] = min(data.get(output_key) or settings.llm_max_output_tokens, settings.llm_max_output_tokens)
-        request = httpx.Request(request.method, request.url,
+        request = httpx.Request(
+            request.method,
+            request.url,
             headers={k: v for k, v in request.headers.items() if k.lower() != "content-length"},
-            json=data, extensions=request.extensions)
+            json=data,
+            extensions=request.extensions,
+        )
     # 保守按 UTF-8 字节预留；不是把字符数冒充真实 tokenizer 用量。
-    tokens = len(request.content) + data.get(output_key, 0) + 32
+    tokens = len(request.content) + int(data.get(output_key) or 0) + 32
     if tokens > settings.llm_tokens_per_minute:
         raise RateLimitExceeded("单次请求超过 Token 配额，请缩小上下文")
     identity = get_identity_context()
@@ -129,7 +166,7 @@ def charge(request, output_tokens=0):
     if scope:
         scope.charge(request, output_tokens)
     if remaining() <= 0:
-        raise TimeoutError("任务期限已到")
+        raise _TaskDeadlineExceeded("任务期限已到")
     metrics.incr("model_request_attempts")
 
 
@@ -140,24 +177,39 @@ def request_gate():
     return gate
 
 
+def async_request_gate():
+    if settings.task_backend == "redis":
+        from app.core.distributed_gate import AsyncRedisGate
+        return AsyncRedisGate()
+    return gate
+
+
 def fallback_request(request):
     if not settings.llm_fallback_model:
         return request
-    data = json.loads(request.content)
+    data = _parse_json_body(request)
     if "messages" not in data:
         return request
     data["model"] = settings.llm_fallback_model
-    return httpx.Request(request.method,request.url,
-        headers={key:value for key,value in request.headers.items() if key.lower()!='content-length'},
-        json=data,extensions=request.extensions)
+    return httpx.Request(
+        request.method,
+        request.url,
+        headers={key: value for key, value in request.headers.items() if key.lower() != 'content-length'},
+        json=data,
+        extensions=request.extensions,
+    )
 
 
 def set_timeout(request):
     duration = min(settings.llm_request_timeout_seconds, remaining())
     if duration <= 0:
-        raise TimeoutError("任务期限已到")
-    request.extensions["timeout"] = {"connect": min(settings.llm_connect_timeout_seconds, duration),
-        "read": duration, "write": duration, "pool": min(settings.llm_queue_timeout_seconds, duration)}
+        raise _TaskDeadlineExceeded("任务期限已到")
+    request.extensions["timeout"] = {
+        "connect": min(settings.llm_connect_timeout_seconds, duration),
+        "read": duration,
+        "write": duration,
+        "pool": min(settings.llm_queue_timeout_seconds, duration),
+    }
 
 
 def retry_delay(response, attempt):
@@ -166,8 +218,8 @@ def retry_delay(response, attempt):
         delay = float(header)
     except ValueError:
         try:
-            delay = (parsedate_to_datetime(header)-datetime.now(timezone.utc)).total_seconds()
-        except (ValueError,TypeError):
+            delay = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError):
             delay = min(4, 0.5 * 2 ** attempt) * (0.75 + 0.25 * (uuid.uuid4().int % 1000) / 1000)
     return max(0, min(delay, remaining()))
 
@@ -186,11 +238,15 @@ class GovernedTransport(httpx.BaseTransport):
             lease = uuid.uuid4().hex
             queue_started = time.monotonic()
             end = time.monotonic() + min(settings.llm_queue_timeout_seconds, remaining())
+            is_remote_limiter = settings.task_backend == "redis"
+            backoff = 0.02 if is_remote_limiter else 0.01
+            max_backoff = 0.08 if is_remote_limiter else 0.02
             while not limiter.acquire(provider, user, tokens, lease):
                 if time.monotonic() >= end:
                     raise RateLimitExceeded("模型请求等待已超时")
-                time.sleep(0.02)
-            metrics.observe('model_queue_wait',time.monotonic()-queue_started)
+                time.sleep(min(backoff, max(0.005, end - time.monotonic())))
+                backoff = min(max_backoff, backoff * 1.5)
+            metrics.observe('model_queue_wait', time.monotonic() - queue_started)
             request_started = time.monotonic()
             response = None
             failed = None
@@ -198,18 +254,23 @@ class GovernedTransport(httpx.BaseTransport):
             try:
                 circuit_enter(provider)
                 entered = True
-                data = json.loads(request.content)
-                charge(tokens, data.get("max_completion_tokens",data.get("max_tokens",0)))
+                data = _parse_json_body(request)
+                is_stream = bool(data.get("stream"))
+                charge(tokens, data.get("max_completion_tokens", data.get("max_tokens", 0)))
                 set_timeout(request)
                 response = self.transport.handle_request(request)
-                response.read()
+                if not (is_stream and response.status_code < 400):
+                    response.read()
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
-            except httpx.TransportError:
+            except _TaskDeadlineExceeded:
+                failed = None
+                raise
+            except (TimeoutError, httpx.TransportError):
                 failed = True
                 if attempt >= settings.llm_retry_attempts:
                     raise
             finally:
-                metrics.observe('model_request',time.monotonic()-request_started)
+                metrics.observe('model_request', time.monotonic() - request_started)
                 limiter.release(provider, user, lease)
                 if entered:
                     circuit_finish(provider, failed)
@@ -233,42 +294,57 @@ class GovernedAsyncTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request):
         request, provider, user, tokens = prepare(request)
         for attempt in range(settings.llm_retry_attempts + 1):
-            limiter = request_gate()
+            limiter = async_request_gate()
+            is_async_limiter = asyncio.iscoroutinefunction(limiter.acquire)
             lease = uuid.uuid4().hex
             queue_started = time.monotonic()
             end = time.monotonic() + min(settings.llm_queue_timeout_seconds, remaining())
-            while not limiter.acquire(provider, user, tokens, lease):
+            backoff = 0.02 if is_async_limiter else 0.01
+            max_backoff = 0.08 if is_async_limiter else 0.02
+            while True:
+                acquired = (
+                    await limiter.acquire(provider, user, tokens, lease)
+                    if is_async_limiter
+                    else limiter.acquire(provider, user, tokens, lease)
+                )
+                if acquired:
+                    break
                 if time.monotonic() >= end:
                     raise RateLimitExceeded("模型请求等待已超时")
-                await asyncio.sleep(0.02)
-            metrics.observe('model_queue_wait',time.monotonic()-queue_started)
+                await asyncio.sleep(min(backoff, max(0.005, end - time.monotonic())))
+                backoff = min(max_backoff, backoff * 1.5)
+            metrics.observe('model_queue_wait', time.monotonic() - queue_started)
             request_started = time.monotonic()
             response = None
             failed = None
             entered = False
             try:
-                circuit_enter(provider)
+                await async_circuit_enter(provider)
                 entered = True
-                data = json.loads(request.content)
-                charge(tokens, data.get("max_completion_tokens",data.get("max_tokens",0)))
+                data = _parse_json_body(request)
+                is_stream = bool(data.get("stream"))
+                charge(tokens, data.get("max_completion_tokens", data.get("max_tokens", 0)))
                 set_timeout(request)
                 async with asyncio.timeout(min(settings.llm_request_timeout_seconds, remaining())):
                     response = await self.transport.handle_async_request(request)
-                    await response.aread()
+                    if not (is_stream and response.status_code < 400):
+                        await response.aread()
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
-            except TimeoutError:
-                failed = True
-                if attempt >= settings.llm_retry_attempts:
-                    raise
-            except httpx.TransportError:
+            except _TaskDeadlineExceeded:
+                failed = None
+                raise
+            except (TimeoutError, httpx.TransportError):
                 failed = True
                 if attempt >= settings.llm_retry_attempts:
                     raise
             finally:
-                metrics.observe('model_request',time.monotonic()-request_started)
-                limiter.release(provider, user, lease)
+                metrics.observe('model_request', time.monotonic() - request_started)
+                if is_async_limiter:
+                    await limiter.release(provider, user, lease)
+                else:
+                    limiter.release(provider, user, lease)
                 if entered:
-                    circuit_finish(provider, failed)
+                    await async_circuit_finish(provider, failed)
             if not failed or attempt >= settings.llm_retry_attempts:
                 return response
             metrics.incr("model_retries")

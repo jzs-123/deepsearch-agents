@@ -206,13 +206,18 @@ class PipelineCache:
             self.embeddings.put(self.embedding_key(text), values)
 
     # ── 查询结果 ──
-    def query_cache_key(self, query: str, canonical_filter: str, top_n: int | None = None) -> str:
+    def query_cache_key(
+        self, query: str, canonical_filter: str, top_n: int | None = None, *, policy: str | None = None
+    ) -> str:
+        active_policy = self.result_policy if policy is None else policy
         parts = [query, canonical_filter, str(top_n or ""), self.fingerprint, self.data_version]
-        return compound_key(*parts, self.result_policy) if self.result_policy else compound_key(*parts)
+        return compound_key(*parts, active_policy) if active_policy else compound_key(*parts)
 
-    def get_query(self, query: str, canonical_filter: str, top_n: int | None = None) -> tuple[str, dict | None]:
+    def get_query(
+        self, query: str, canonical_filter: str, top_n: int | None = None, *, policy: str | None = None
+    ) -> tuple[str, dict | None]:
         """返回 (缓存键, 载荷)。载荷必须是含 `results` 列表的字典,否则按未命中处理。"""
-        key = self.query_cache_key(query, canonical_filter, top_n)
+        key = self.query_cache_key(query, canonical_filter, top_n, policy=policy)
         if not self.enabled:
             return key, None
         payload = self.queries.get(key)
@@ -222,7 +227,9 @@ class PipelineCache:
         self.stats.query_hits += 1
         return key, payload
 
-    def put_query(self, query: str, canonical_filter: str, payload: dict, top_n: int | None = None) -> None:
+    def put_query(
+        self, query: str, canonical_filter: str, payload: dict, top_n: int | None = None, *, policy: str | None = None
+    ) -> None:
         """按原样存载荷(调用方负责给出 `{"results": [...]}` 结构)。
 
         注意不要把 payload 再包一层——早先版本在这里多包了一层 `{"results": payload}`,
@@ -230,12 +237,13 @@ class PipelineCache:
         """
         if not self.enabled:
             return
-        self.queries.put(self.query_cache_key(query, canonical_filter, top_n), payload)
+        self.queries.put(self.query_cache_key(query, canonical_filter, top_n, policy=policy), payload)
 
     # ── 生成结果 ──
     def generation_cache_key(
-        self, query: str, canonical_filter: str, chunk_ids: list[str], model: str
+        self, query: str, canonical_filter: str, chunk_ids: list[str], model: str, *, policy: str | None = None
     ) -> str:
+        active_policy = self.result_policy if policy is None else policy
         parts = (
             query,
             canonical_filter,
@@ -244,12 +252,12 @@ class PipelineCache:
             self.fingerprint,
             self.data_version,
         )
-        return compound_key(*parts, self.result_policy) if self.result_policy else compound_key(*parts)
+        return compound_key(*parts, active_policy) if active_policy else compound_key(*parts)
 
     def get_generation(
-        self, query: str, canonical_filter: str, chunk_ids: list[str], model: str
+        self, query: str, canonical_filter: str, chunk_ids: list[str], model: str, *, policy: str | None = None
     ) -> tuple[str, dict | None]:
-        key = self.generation_cache_key(query, canonical_filter, chunk_ids, model)
+        key = self.generation_cache_key(query, canonical_filter, chunk_ids, model, policy=policy)
         if not self.enabled:
             return key, None
         payload = self.generations.get(key)
@@ -266,11 +274,14 @@ class PipelineCache:
         chunk_ids: list[str],
         model: str,
         payload: dict,
+        *,
+        policy: str | None = None,
     ) -> None:
         if not self.enabled:
             return
         self.generations.put(
-            self.generation_cache_key(query, canonical_filter, chunk_ids, model), payload
+            self.generation_cache_key(query, canonical_filter, chunk_ids, model, policy=policy),
+            payload,
         )
 
     # ── 运维 ──

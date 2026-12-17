@@ -47,7 +47,7 @@ def save_memory(
     identity = get_identity_context()
     key = get_memory_manager().remember(identity, kind, content, importance=importance)
     logger.info("save_memory kind=%s key=%s", kind, key)
-    return f"已保存长期记忆 [{kind}]: {content}"
+    return f"已保存长期记忆 [{kind}] (key={key}): {content}"
 
 
 @tool
@@ -84,6 +84,8 @@ def forget_memory(key: str) -> str:
     if err:
         return err
     identity = get_identity_context()
-    get_memory_manager().forget(identity, key)
-    logger.info("forget_memory key=%s", key)
-    return f"已删除记忆: {key}"
+    deleted = get_memory_manager().forget(identity, key)
+    logger.info("forget_memory key=%s deleted=%s", key, deleted)
+    if deleted:
+        return f"已删除记忆: {key}"
+    return f"未找到可删除的记忆: {key}"

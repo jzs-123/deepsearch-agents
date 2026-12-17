@@ -194,8 +194,9 @@ def test_execution_cap_keeps_order_and_marks_partial(monkeypatch):
     monkeypatch.setattr(db, 'connect', lambda **_: Connection())
     monkeypatch.setattr(db, 'get_db_config', lambda: {})
     columns, rows, truncated = db.execute_database_query('SELECT quantity_on_hand FROM inventory ORDER BY quantity_on_hand ASC')
-    assert statements[0] == 'SET SESSION max_execution_time = 10000'
-    assert statements[1].endswith('ORDER BY quantity_on_hand ASC LIMIT 10001')
+    assert 'SET SESSION TRANSACTION READ ONLY' in statements
+    assert 'SET SESSION max_execution_time = 10000' in statements
+    assert statements[-1].endswith('ORDER BY quantity_on_hand ASC LIMIT 10001')
     assert columns == ['quantity_on_hand']
     assert len(rows) == 10000 and truncated
 

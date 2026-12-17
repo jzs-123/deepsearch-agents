@@ -6,16 +6,20 @@ list_sql_tables 用于发现真实表名，get_table_data 用于预览字段和�
 execute_sql_query 用于在确认结构后执行自定义查询。
 """
 
+import csv
+import io
 import os
 import time
+import warnings
 from threading import Lock
 
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from mysql.connector import Error, connect
-from sqlglot import parse_one
+from sqlglot import exp, parse_one
 
 from app.api.monitor import monitor
+from app.core.config import settings
 from app.utils.sql_guard import assert_readonly_sql, validate_identifier
 
 load_dotenv()
@@ -30,16 +34,16 @@ def get_db_config():
     :return: mysql.connector.connect 可直接使用的连接参数
     """
     config = {
-        "host": os.getenv("MYSQL_HOST", "localhost"),
-        "port": int(os.getenv("MYSQL_PORT", "3306")),
+        "host": os.getenv("MYSQL_HOST", settings.mysql_host),
+        "port": int(os.getenv("MYSQL_PORT", str(settings.mysql_port))),
         "user": os.getenv("MYSQL_USER"),
         "password": os.getenv("MYSQL_PASSWORD"),
         "database": os.getenv("MYSQL_DATABASE"),
-        "charset": os.getenv("MYSQL_CHARSET", "utf8mb4"),
-        "collation": os.getenv("MYSQL_COLLATION", "utf8mb4_unicode_ci"),
+        "charset": os.getenv("MYSQL_CHARSET", settings.mysql_charset),
+        "collation": os.getenv("MYSQL_COLLATION", settings.mysql_collation),
         "autocommit": True,
         "connection_timeout": 8,
-        "sql_mode": os.getenv("MYSQL_SQL_MODE", "TRADITIONAL"),
+        "sql_mode": os.getenv("MYSQL_SQL_MODE", settings.mysql_sql_mode),
     }
 
     # 去掉未配置的可选项，避免把 None 传给 mysql.connector 造成连接参数异常
@@ -80,12 +84,14 @@ def get_database_schema() -> dict:
 
 
 def execute_database_query(query: str):
-    """已通过口径校验的查询；限制执行时间和取数，原始结果不交给模型重写。"""
+    """已通过口径校验的查询；限制只读事务、执行时间和取数，原始结果不交给模型重写。"""
+    query = assert_readonly_sql(query)
     with connect(**get_db_config()) as conn:
         with conn.cursor() as cursor:
+            cursor.execute("SET SESSION TRANSACTION READ ONLY")
             cursor.execute("SET SESSION max_execution_time = 10000")
             tree = parse_one(query, read="mysql")
-            if not tree.args.get("limit"):
+            if isinstance(tree, exp.Select) and not tree.args.get("limit"):
                 tree = tree.limit(10001)
             cursor.execute(tree.sql(dialect="mysql"))
             columns = [column[0] for column in cursor.description]
@@ -207,56 +213,46 @@ def get_table_data(table_name) -> str:
 @tool
 def execute_sql_query(query) -> str:
     """
-    执行自定义 SQL 查询
+    [已弃用] 执行自定义 SQL 查询（仅保留向后兼容，生产请走 database_query_agent / execute_database_query）。
 
-    切记：执行之前，需要通过 list_sql_tables 明确真实表名，
-    再通过 get_table_data 明确表结构和数据格式。
-    适合多表关联、筛选、聚合、排序等复杂查询。
+    已补充只读事务、10s 执行超时与 1000 行上限防护。
     :param query: 要执行的自定义 SQL 语句
     :return: CSV 格式数据
-             1. 第一行是列信息，列之间使用英文逗号分隔
-             2. 第二行开始是表数据，值之间也使用英文逗号分隔
-             3. 行和行之间使用 \n 分隔
-             例如：
-                id,name,age\n -> 列头
-                1,张三,18\n
-                1,张三,18\n
     """
-    # 埋点：记录模型最终生成的 SQL，便于教学时观察是否真的落到了正确表字段上
+    warnings.warn(
+        "execute_sql_query 已弃用，请改用受口径校验保护的 execute_database_query。",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     monitor.report_tool(
         tool_name="数据库表数据查询工具：execute_sql_query", args={"query": query}
     )
 
-    # 获取数据库参数
     config = get_db_config()
 
-    # 自定义查询和 get_table_data 的结果处理逻辑一致：
-    # 执行 SQL -> 读取 description 得到列名 -> fetchall 得到数据 -> 拼成 CSV 返回
     try:
-        # ★ 安全加固:仅放行只读查询,拦截 DML/DDL 与管理类语句
         query = assert_readonly_sql(query)
+        tree = parse_one(query, read="mysql")
+        if isinstance(tree, exp.Select) and not tree.args.get("limit"):
+            tree = tree.limit(1000)
+        safe_sql = tree.sql(dialect="mysql")
         with connect(**config) as conn:
             with conn.cursor() as cursor:
-                cursor.execute(query)
+                cursor.execute("SET SESSION TRANSACTION READ ONLY")
+                cursor.execute("SET SESSION max_execution_time = 10000")
+                cursor.execute(safe_sql)
 
-                # 非查询类 SQL 没有结果集描述，这里统一返回提示，避免工具调用直接抛错给模型
                 description = cursor.description
                 if not description:
-                    return f"执行自定义 SQL 语句没有查询结果，SQL 为：{query}"
-                # description => [("列1", ...), ("列2", ...)]
+                    return f"执行自定义 SQL 语句没有查询结果，SQL 为：{safe_sql}"
                 columns = [desc[0] for desc in description]
-
-                # rows => [(值1, 值2), (值1, 值2)]
                 rows = cursor.fetchall()
-
-                # 每行元组统一转为逗号分隔文本，便于模型读取和后续整理
-                results = [",".join(map(str, row)) for row in rows]
-
-                # 第一行是列名，后续是查询数据
-                header_str = ",".join(columns)
-                data_str = "\n".join(results)
-                return f"{header_str}\n{data_str}"
-    except Error as e:
+                buf = io.StringIO()
+                writer = csv.writer(buf, lineterminator="\n")
+                writer.writerow(columns)
+                writer.writerows(rows)
+                return buf.getvalue().rstrip("\n")
+    except (Error, ValueError) as e:
         return f"查询出现异常：{str(e)}"
 
 

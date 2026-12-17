@@ -62,7 +62,8 @@ logger = get_logger("agent.main")
 
 # 当前文件位于 app/agent/main_agent.py,parents[1] 即 app 目录(工作根目录,
 # output/updated/data/skills 等都落在其下)
-project_root_path = Path(__file__).parents[1].resolve()
+_DEFAULT_PROJECT_ROOT = Path(__file__).parents[1].resolve()
+project_root_path = _DEFAULT_PROJECT_ROOT
 
 # Skill 通过 FilesystemBackend 从 app/skills 目录按需加载(渐进式披露):
 # 先注入各技能的 name/description,模型判断触发后再读取完整 SKILL.md。
@@ -124,7 +125,18 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
     logger.info("开始执行会话 session_id=%s user=%s", session_id, identity.user_id)
 
     # 每个会话独立使用 output/session_{session_id},避免不同用户的产物互相覆盖
-    session_dir = project_root_path / "output" / f"session_{session_id}"
+    # 若测试覆写了 project_root_path，则优先落在该根目录下；正常运行时统一读取 settings 配置。
+    base_output_dir = (
+        project_root_path / "output"
+        if project_root_path != _DEFAULT_PROJECT_ROOT
+        else Path(settings.output_dir)
+    )
+    base_updated_dir = (
+        project_root_path / "updated"
+        if project_root_path != _DEFAULT_PROJECT_ROOT
+        else Path(settings.updated_dir)
+    )
+    session_dir = base_output_dir / f"session_{session_id}"
     session_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(project_root_path / "skills", session_dir / "skills", dirs_exist_ok=True)
 
@@ -132,7 +144,7 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
     relative_session_dir_str = "/"
 
     # 上传文件先落在 updated/session_{session_id},执行前复制到本次 output 工作目录
-    updated_dir_path = project_root_path / "updated" / f"session_{session_id}"
+    updated_dir_path = base_updated_dir / f"session_{session_id}"
     updated_info_prompt = ""
     if updated_dir_path.exists():
         files = [f.name for f in updated_dir_path.iterdir() if f.is_file()]
@@ -194,7 +206,7 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
     db_token = database_run.set(db_scope)
     scope = Execution(required=set(settings.agent_required_sources))
     scope.state_path = state_dir / f"{run_thread_id}.json"
-    scope.restore()
+    scope.restore(resume=resume)
     execution_token = execution.set(scope)
 
     try:
@@ -219,6 +231,9 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
                                         if tool_call["name"] == "task":
                                             subagent_type = tool_call["args"]["subagent_type"]
                                             subagent_desc = tool_call["args"]["description"]
+                                            with scope.lock:
+                                                if subagent_type not in scope.used_assistants:
+                                                    scope.used_assistants.append(subagent_type)
                                             monitor.report_assistant(subagent_type, {"description": subagent_desc})
             except Exception as exc:
                 if not any(outcome["status"] == "success" for outcome in scope.outcomes):
@@ -236,7 +251,15 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
                 elif final_result.status == "success":
                     final_result.status = "partial" if successful_names else "failed"
             if db_scope.result:
-                other_assistants = any(event["event"] == "assistant_call" and event["data"].get("assistant_name") != database_query_agent["name"] for event in collected_events)
+                db_name = database_query_agent["name"]
+                other_assistants = (
+                    any(
+                        event["event"] == "assistant_call" and event["data"].get("assistant_name") != db_name
+                        for event in collected_events
+                    )
+                    or any(name != db_name for name in scope.used_assistants)
+                    or any(outcome.get("name") != db_name for outcome in scope.outcomes)
+                )
                 # 直接取数由程序呈现完整原始数据，防止主模型再漏行、改数或声称字段不存在。
                 if not other_assistants and db_scope.response_mode == "table" and all(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.answer = db_scope.answer
@@ -287,17 +310,20 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
         logger.exception("会话 %s 执行异常", session_id)
         raise
     else:
-        # 正常完成:保存助手最终响应(带真实内容,供历史重放使用)
+        # 正常完成:保存助手最终响应(带真实内容,供历史重放使用)；续跑已落库时防重复保存
         from app.api.task_store import assert_worker_owner
         assert_worker_owner()
-        save_message(
-            session_id,
-            "assistant",
-            final_result.answer,
-            json.dumps(collected_events, ensure_ascii=False, default=str),
-            identity.user_id,
-            identity.tenant_id,
-        )
+        if not scope.assistant_saved:
+            save_message(
+                session_id,
+                "assistant",
+                final_result.answer,
+                json.dumps(collected_events, ensure_ascii=False, default=str),
+                identity.user_id,
+                identity.tenant_id,
+            )
+            scope.assistant_saved = True
+            scope.persist()
         monitor.report_task_result(final_result)
         return final_result
     finally:

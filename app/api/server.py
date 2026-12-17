@@ -73,7 +73,7 @@ _shutting_down = False
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """服务生命周期入口:绑定事件循环、初始化日志与并发信号量。"""
+    """服务生命周期入口:绑定事件循环、初始化日志、Checkpoint 表与并发信号量。"""
     configure_logging()
     global _shutting_down
     _shutting_down = False
@@ -81,11 +81,18 @@ async def lifespan(_app: FastAPI):
     manager.set_loop(loop)
     if settings.task_backend == "local":
         task_store.interrupt_unfinished()
+    if settings.checkpoint_database_url:
+        from app.agent.checkpoints import ensure_checkpoint_schema
+        try:
+            await ensure_checkpoint_schema()
+        except Exception as exc:
+            logger.warning("启动期初始化 Checkpoint 表失败（将在首次执行重试）: %s", exc)
     logger.info("服务启动,绑定事件循环: %s", id(loop))
     try:
         yield
     finally:
         _shutting_down = True
+        await _redis_event_hub.close()
         running = list(active_tasks.values())
         for task in running:
             task.cancel()
@@ -96,27 +103,173 @@ async def lifespan(_app: FastAPI):
         logger.info("服务关闭")
 
 
-# 当前文件位于 app/api/server.py,运行时目录统一收敛到 app 目录
+# 运行时目录统一由 settings 配置管理，默认仍落在 app/output 与 app/updated
 current_dir = Path(__file__).resolve().parent
 project_root = current_dir.parent
 
 app = FastAPI(title="DeepAgents API", lifespan=lifespan)
 
 # output 保存每个会话最终工作区,前端只允许从这里浏览和下载生成文件
-output_dir = project_root / "output"
-output_dir.mkdir(exist_ok=True)
+output_dir = Path(settings.output_dir)
+output_dir.mkdir(parents=True, exist_ok=True)
 
 # updated 暂存用户上传文件,run_deep_agent 启动时会复制到对应 output/session_xxx
-updated_dir = project_root / "updated"
-updated_dir.mkdir(exist_ok=True)
+updated_dir = Path(settings.updated_dir)
+updated_dir.mkdir(parents=True, exist_ok=True)
 
 kb_upload_dir = updated_dir / "knowledge_bases"
-kb_upload_dir.mkdir(exist_ok=True)
+kb_upload_dir.mkdir(parents=True, exist_ok=True)
 
 MAX_KB_FILE_BYTES = 50 * 1024 * 1024
-_kb_ingest_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-_session_upload_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-_task_submit_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+class _BoundedLockPool(dict[str, asyncio.Lock]):
+    """带空闲回收的有界协程锁池，避免长期运行下按会话/知识库键无限增长。"""
+
+    def __init__(self, max_entries: int = 512) -> None:
+        super().__init__()
+        self._max_entries = max_entries
+
+    def __getitem__(self, key: str) -> asyncio.Lock:
+        lock = super().get(key)
+        if lock is not None:
+            return lock
+        if len(self) >= self._max_entries:
+            idle_keys = [k for k, v in list(self.items()) if not v.locked()]
+            for k in idle_keys[: max(1, len(self) - self._max_entries // 2)]:
+                self.pop(k, None)
+        lock = asyncio.Lock()
+        self[key] = lock
+        return lock
+
+
+_kb_ingest_locks = _BoundedLockPool()
+_session_upload_locks = _BoundedLockPool()
+_task_submit_locks = _BoundedLockPool()
+
+
+class RedisEventHub:
+    """进程内共享单条 Redis Pub/Sub 连接，按 thread_id 多路复用分发至本地全部 WebSocket。"""
+
+    def __init__(self) -> None:
+        self._channels: dict[str, set[WebSocket]] = defaultdict(set)
+        self._lock = asyncio.Lock()
+        self._client = None
+        self._pubsub = None
+        self._runner: asyncio.Task | None = None
+        self._closed = False
+
+    def _channel_name(self, thread_id: str) -> str:
+        return f"deepsearch:events:{thread_id}"
+
+    async def subscribe(self, thread_id: str, websocket: WebSocket) -> None:
+        async with self._lock:
+            self._closed = False
+            channel = self._channel_name(thread_id)
+            first_for_channel = len(self._channels[channel]) == 0
+            self._channels[channel].add(websocket)
+            if self._runner is None or self._runner.done():
+                self._runner = asyncio.create_task(self._listen_loop())
+            elif first_for_channel and self._pubsub is not None:
+                try:
+                    await self._pubsub.subscribe(channel)
+                except Exception as exc:
+                    logger.warning("Redis Pub/Sub 增量订阅失败，等待重连同步: %s", exc)
+
+    async def unsubscribe(self, thread_id: str, websocket: WebSocket) -> None:
+        async with self._lock:
+            channel = self._channel_name(thread_id)
+            sockets = self._channels.get(channel)
+            if not sockets:
+                return
+            sockets.discard(websocket)
+            if not sockets:
+                self._channels.pop(channel, None)
+                if self._pubsub is not None:
+                    try:
+                        await self._pubsub.unsubscribe(channel)
+                    except Exception:
+                        pass
+
+    async def _dispatch(self, channel: str, data: str) -> None:
+        sockets = list(self._channels.get(channel, ()))
+        if not sockets:
+            return
+        dead: list[WebSocket] = []
+        for ws in sockets:
+            try:
+                await ws.send_text(data)
+            except Exception:
+                dead.append(ws)
+        if dead:
+            async with self._lock:
+                group = self._channels.get(channel)
+                if group:
+                    for ws in dead:
+                        group.discard(ws)
+                    if not group:
+                        self._channels.pop(channel, None)
+
+    async def _listen_loop(self) -> None:
+        import redis.asyncio as redis
+
+        backoff = 0.5
+        while not self._closed:
+            if not self._channels:
+                await asyncio.sleep(0.1)
+                continue
+            client = None
+            pubsub = None
+            try:
+                client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+                pubsub = client.pubsub()
+                async with self._lock:
+                    self._client = client
+                    self._pubsub = pubsub
+                    active_channels = list(self._channels.keys())
+                if active_channels:
+                    await pubsub.subscribe(*active_channels)
+                backoff = 0.5
+                while not self._closed:
+                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if message and message.get("type") == "message":
+                        await self._dispatch(str(message["channel"]), str(message["data"]))
+                    if not self._channels:
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Redis Pub/Sub 多路复用连接中断，%.1fs 后重连: %s", backoff, exc)
+                await asyncio.sleep(backoff)
+                backoff = min(5.0, backoff * 2)
+            finally:
+                async with self._lock:
+                    if self._pubsub is pubsub:
+                        self._pubsub = None
+                    if self._client is client:
+                        self._client = None
+                if pubsub is not None:
+                    try:
+                        await pubsub.aclose()
+                    except Exception:
+                        pass
+                if client is not None:
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+
+    async def close(self) -> None:
+        self._closed = True
+        runner = self._runner
+        self._runner = None
+        if runner is not None and not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+        self._channels.clear()
+
+
+_redis_event_hub = RedisEventHub()
 
 
 # ─── 中间件 ──────────────────────────────────────────────────
@@ -165,6 +318,10 @@ class RateLimitMiddleware:
         client = scope.get("client") or ("unknown", 0)
         ip = client[0]
         now = time.monotonic()
+        if len(self._hits) > 1024:
+            expired = [k for k, dq in list(self._hits.items()) if not dq or now - dq[-1] > 60]
+            for k in expired:
+                self._hits.pop(k, None)
         window = self._hits[ip]
         while window and now - window[0] > 60:
             window.popleft()
@@ -412,6 +569,38 @@ async def cancel_task(thread_id: str, http_request: Request):
     task.cancel()
 
     return {"status": "cancelling", "thread_id": thread_id, "task_id": snapshot["task_id"]}
+
+
+@app.get("/api/tasks/dead-letters")
+async def list_dead_letter_tasks(http_request: Request, limit: int = 50):
+    """查询当前用户归属的死信任务记录（仅 Redis 多 Worker 模式启用）。"""
+    identity = _resolve_identity(http_request.headers)
+    if settings.task_backend != "redis":
+        return {"items": []}
+    from app.api.broker import list_dead_letters
+
+    items = await asyncio.to_thread(list_dead_letters, identity, max(1, min(limit, 100)))
+    return {"items": items}
+
+
+@app.post("/api/tasks/dead-letters/{entry_id}/replay")
+async def replay_dead_letter_task(entry_id: str, http_request: Request):
+    """重放归属当前用户的指定死信任务。"""
+    identity = _resolve_identity(http_request.headers)
+    if settings.task_backend != "redis":
+        raise HTTPException(status_code=400, detail="当前为本地任务模式，无死信队列")
+    from app.api.broker import replay_dead_letter
+
+    try:
+        return await asyncio.to_thread(replay_dead_letter, entry_id, identity)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except OverflowError as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "5"}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/tasks/{task_id}")
@@ -753,20 +942,10 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     logger.info("建立 WebSocket 连接: %s", thread_id)
     await manager.connect(websocket, thread_id)
 
-    relay = None
+    subscribed_hub = False
     if settings.task_backend == "redis":
-        async def forward_events():
-            import redis.asyncio as redis
-            client = redis.Redis.from_url(settings.redis_url,decode_responses=True)
-            try:
-                async with client.pubsub() as subscription:
-                    await subscription.subscribe(f"deepsearch:events:{thread_id}")
-                    async for event in subscription.listen():
-                        if event["type"] == "message":
-                            await websocket.send_text(event["data"])
-            finally:
-                await client.aclose()
-        relay = asyncio.create_task(forward_events())
+        await _redis_event_hub.subscribe(thread_id, websocket)
+        subscribed_hub = True
 
     try:
         while True:
@@ -779,9 +958,8 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
         logger.warning("WebSocket 连接异常: %s", e)
         manager.disconnect(websocket, thread_id)
     finally:
-        if relay:
-            relay.cancel()
-            await asyncio.gather(relay,return_exceptions=True)
+        if subscribed_hub:
+            await _redis_event_hub.unsubscribe(thread_id, websocket)
 
 
 if __name__ == "__main__":

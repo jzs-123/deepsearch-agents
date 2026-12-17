@@ -68,7 +68,7 @@ def tokenize(text: str, stopwords: set[str] | None = None, min_len: int = 1) -> 
 
 
 def _jieba_cut(text: str) -> list[str]:
-    """延迟加载 jieba:不装也能跑(退化为单字 + 二元组),装了则用真实分词。"""
+    """延迟加载 jieba:不装或词典缺失时也能跑(退化为单字 + 二元组),正常时用真实分词。"""
     global _JIEBA
     if _JIEBA is None:
         try:
@@ -80,11 +80,16 @@ def _jieba_cut(text: str) -> list[str]:
             logger.warning("未安装 jieba,中文将退化为单字切分。建议: pip install jieba")
             _JIEBA = False
 
-    if _JIEBA is False:
-        chars = list(text)
-        # 退化模式:单字 + 相邻二元组,尽量保住一点词组信息
-        return chars + [a + b for a, b in zip(chars, chars[1:])]
-    return _JIEBA(text)
+    if _JIEBA is not False:
+        try:
+            return _JIEBA(text)
+        except OSError as exc:
+            logger.warning("jieba 词典不可用(%s),中文将退化为单字+二元组切分", exc)
+            _JIEBA = False
+
+    chars = list(text)
+    # 退化模式:单字 + 相邻二元组,尽量保住一点词组信息
+    return chars + [a + b for a, b in zip(chars, chars[1:])]
 
 
 _JIEBA = None

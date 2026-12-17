@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import json
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from datetime import datetime, timezone
@@ -133,15 +134,19 @@ class RagPipeline:
             在 rag_data/ 下建出一个空目录,后续查询都得到「库是空的」这种误导性结果,
             而不是「库不存在」这个真实原因。
         """
-        self.config = config or load_rag_config()
-        self._base_config = self.config
-        self._calibrated_config = self.config
-        self.kb = kb or self.config.default_kb
-        self.kb_dir = self.config.kb_dir(self.kb)
+        self._base_config = config or load_rag_config()
+        self._effective_config_var: ContextVar[RagConfig | None] = ContextVar(
+            f"rag_effective_config_{id(self)}", default=None
+        )
+        self._debug_var: ContextVar[dict | None] = ContextVar(
+            f"rag_last_search_debug_{id(self)}", default=None
+        )
+        self._policy_var: ContextVar[str | None] = ContextVar(
+            f"rag_result_policy_{id(self)}", default=None
+        )
+        self.kb = kb or self._base_config.default_kb
+        self.kb_dir = self._base_config.kb_dir(self.kb)
         self._bm25: BM25Index | None = None
-        # 最近一次 search 的审计信息(用了哪些变体、各自命中几条、是否重试、谁胜出)。
-        # 检索过程对本模块是"有状态"的,但对外仍只返回结果列表 —— 不改变既有返回类型。
-        self.last_search_debug: dict = {}
 
         # 向量后端:允许外部注入(测试用 stub,避免每次跑测试都加载模型)
         self.embedder = embedder or build_embedder(
@@ -182,6 +187,26 @@ class RagPipeline:
                 old_size,
                 self.config.chunk_size,
             )
+
+    @property
+    def config(self) -> RagConfig:
+        """当前调用上下文生效的配置（并发请求按 ContextVar 隔离，互不覆盖）。"""
+        return self._effective_config_var.get() or self._base_config
+
+    @config.setter
+    def config(self, value: RagConfig) -> None:
+        self._base_config = value
+        self._effective_config_var.set(None)
+
+    @property
+    def last_search_debug(self) -> dict:
+        """最近一次 search 的审计信息（按线程/协程 ContextVar 隔离）。"""
+        debug = self._debug_var.get()
+        return debug if debug is not None else {}
+
+    @last_search_debug.setter
+    def last_search_debug(self, value: dict) -> None:
+        self._debug_var.set(value)
 
     # ────────────────────────── 入库 ──────────────────────────
 
@@ -787,21 +812,20 @@ class RagPipeline:
         question_time = parsed_time(as_of) if as_of else None
         if as_of and question_time is None:
             raise ValueError('as_of 必须是 ISO 日期或带时区的时间')
-        if self.config is not self._calibrated_config:
-            self._base_config = self.config
-        self.config, calibration = apply_calibration(
+        effective_config, calibration = apply_calibration(
             self._base_config, self.kb, self.store.meta, self.embedder.fingerprint
         )
-        self._calibrated_config = self.config
-        # 检索策略和阈值变化只切换结果缓存键，保留内容寻址的 embedding 缓存。
-        self.cache.result_policy = json.dumps({
-            "settings": retrieval_settings(self.config), "threshold": self.config.min_score,
+        self._effective_config_var.set(effective_config)
+        # 检索策略和阈值变化只切换本次调用的结果缓存键，不原地修改共享 cache 实例。
+        result_policy = json.dumps({
+            "settings": retrieval_settings(effective_config), "threshold": effective_config.min_score,
             "top_k": top_k, "top_n": top_n, "rerank": rerank, "rewrite": rewrite,
-            "time_window": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H') if self.config.time_policy_enabled else None,
+            "time_window": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H') if effective_config.time_policy_enabled else None,
             "as_of": question_time.isoformat() if question_time else None,
         }, sort_keys=True, ensure_ascii=False)
-        top_k = top_k or self.config.top_k
-        top_n = top_n or self.config.top_n
+        self._policy_var.set(result_policy)
+        top_k = top_k or effective_config.top_k
+        top_n = top_n or effective_config.top_n
         normalized_filter = normalize_filter(filter)
         filter_spec = {str(key): value for key, value in (filter or {}).items()}
         available_fields = self.filter_fields
@@ -829,7 +853,9 @@ class RagPipeline:
         use_rerank = (self.config.rerank_mode != "off") if rerank is None else rerank
 
         # ── 查询结果缓存:命中则直接返回缓存结果(并显式标注 cached=True) ──
-        cache_key, cached_payload = self.cache.get_query(question, canonical_filter(filter), top_n)
+        cache_key, cached_payload = self.cache.get_query(
+            question, canonical_filter(filter), top_n, policy=result_policy
+        )
         cache_info = {
             "used": bool(self.cache.enabled),
             "type": "query",
@@ -952,6 +978,7 @@ class RagPipeline:
                     "data_version": self.store.data_version,
                 },
                 top_n=top_n,
+                policy=result_policy,
             )
         if _record_audit:
             self._record_search_audit(question, results, cache_info)
@@ -1014,8 +1041,9 @@ class RagPipeline:
 
         # ── 生成结果缓存:命中则跳过整次大模型调用 ──
         chunk_ids = [item.chunk.chunk_id for item in chunks]
+        active_policy = self._policy_var.get()
         gen_key, cached_answer = self.cache.get_generation(
-            question, canonical, chunk_ids, self.config.llm_model
+            question, canonical, chunk_ids, self.config.llm_model, policy=active_policy
         )
         cache_info["key"] = gen_key
         answer: Answer | None = None
@@ -1048,6 +1076,7 @@ class RagPipeline:
                     chunk_ids,
                     self.config.llm_model,
                     answer.to_dict(),
+                    policy=active_policy,
                 )
 
         answer.debug["elapsed"] = round(time.time() - started, 3)

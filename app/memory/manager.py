@@ -129,18 +129,19 @@ class MemoryManager:
             kind = meta.get("kind", "fact")
             tags = rec.tags
             tag_str = f" #{' #'.join(tags)}" if tags else ""
-            lines.append(f"- [{kind}]{tag_str} {rec.content}")
+            lines.append(f"- [{kind}] (key={rec.key}){tag_str} {rec.content}")
         return "\n".join(lines)
 
     # ─── 遗忘与衰减 ────────────────────────────────────────
 
     def forget(self, identity: Identity, key: str) -> bool:
-        """按 key 删除当前用户命名空间下的记忆。"""
+        """按 key 删除当前用户命名空间下的记忆，仅在实际删除记录时返回 True。"""
         deleted = False
         for kind in ALL_KINDS:
             ns = user_namespace(identity) + (kind,)
-            self.store.delete(ns, key)
-            deleted = True
+            if self.store.get(ns, key) is not None:
+                self.store.delete(ns, key)
+                deleted = True
         return deleted
 
     def decay(

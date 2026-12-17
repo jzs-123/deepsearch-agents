@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Iterable
 
 from app.rag.types import Chunk
+from app.rag.vectorstore import EmbeddingMismatchError
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +43,6 @@ META_FILE = "meta.json"
 # collection 名：本地模式每个知识库一个独立 qdrant 实例，名字无所谓；远程模式共享实例，
 # 远程模式按完整知识库路径生成独立 collection，包含租户目录。
 COLLECTION_NAME = "rag_chunks"
-
-
-class EmbeddingMismatchError(RuntimeError):
-    """知识库向量与当前查询向量不兼容（后端/模型/维度不一致）。"""
 
 
 class SearchHit:

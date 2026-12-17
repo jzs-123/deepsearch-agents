@@ -23,7 +23,7 @@ def worker_write_guard():
     if not task_id or not worker or _writing.get():
         yield
         return
-    with history._lock:
+    with history.db_lock():
         suffix=' FOR UPDATE' if hasattr(history._conn,'connection') else ''
         row=history._conn.execute('SELECT worker_id FROM tasks WHERE task_id=?'+suffix,(task_id,)).fetchone()
         try:
@@ -44,14 +44,15 @@ def worker_write_guard():
 def assert_worker_owner():
     task_id, worker = current_task_id.get(), current_worker_id.get()
     if task_id and worker:
-        with history._lock:
+        with history.db_lock():
             row=history._conn.execute("SELECT worker_id FROM tasks WHERE task_id=?",(task_id,)).fetchone()
+            history._conn.commit()
             if not row or row["worker_id"] != worker:
                 raise WorkerOwnershipLost("任务执行权已经转移")
 
 
 def claim_worker(task_id, worker, recovery=False):
-    with history._lock:
+    with history.db_lock():
         condition="status IN ('queued','running','cancelling')" if recovery else "status IN ('queued','cancelling') AND worker_id=''"
         cursor=history._conn.execute("UPDATE tasks SET worker_id=? WHERE task_id=? AND "+condition,(worker,task_id))
         history._conn.commit()
@@ -67,7 +68,7 @@ TRANSITIONS = {
 def create_task(thread_id, identity, query):
     task_id = uuid.uuid4().hex
     now=history._now_iso()
-    with history._lock:
+    with history.db_lock():
         history._conn.execute(
             "INSERT INTO tasks(task_id,thread_id,user_id,tenant_id,status,query,created_at,queued_at) "
             "VALUES(?,?,?,?, 'queued', ?,?,?)",
@@ -78,7 +79,7 @@ def create_task(thread_id, identity, query):
 
 
 def get_task(task_id, identity):
-    with history._lock:
+    with history.db_lock():
         row = history._conn.execute(
             "SELECT t.* FROM tasks t JOIN sessions s ON s.thread_id=t.thread_id "
             "WHERE t.task_id=? AND t.user_id=? AND t.tenant_id=? AND s.deleted=0",
@@ -89,7 +90,7 @@ def get_task(task_id, identity):
 
 
 def latest_task(thread_id, identity):
-    with history._lock:
+    with history.db_lock():
         row = history._conn.execute(
             "SELECT t.* FROM tasks t JOIN sessions s ON s.thread_id=t.thread_id "
             "WHERE t.thread_id=? AND t.user_id=? AND t.tenant_id=? AND s.deleted=0 "
@@ -102,7 +103,7 @@ def latest_task(thread_id, identity):
 
 def waiting_tasks(limit=100):
     """queued 行兼作入队记录；覆盖创建后 API 在 Redis 确认前退出的窗口。"""
-    with history._lock:
+    with history.db_lock():
         rows=history._conn.execute(
             "SELECT t.task_id,t.user_id,t.tenant_id,t.resume_requested,t.queued_at,t.created_at FROM tasks t JOIN sessions s ON s.thread_id=t.thread_id "
             "WHERE t.status='queued' AND t.worker_id='' AND s.deleted=0 ORDER BY t.created_at LIMIT ?",(limit,)).fetchall()
@@ -121,10 +122,11 @@ def _snapshot(row):
 
 def transition(task_id, status, *, result="", error_code="", error_message="", output=None):
     """终态不可覆盖；非法流转直接失败，避免取消与成功互相覆盖。"""
-    with history._lock:
+    with history.db_lock():
         query = "SELECT status,worker_id FROM tasks WHERE task_id=?" + (" FOR UPDATE" if hasattr(history._conn, "connection") else "")
         row = history._conn.execute(query, (task_id,)).fetchone()
         if not row:
+            history._conn.rollback()
             raise ValueError("任务不存在")
         if current_worker_id.get() and row["worker_id"] != current_worker_id.get():
             history._conn.rollback()
@@ -144,7 +146,7 @@ def transition(task_id, status, *, result="", error_code="", error_message="", o
 
 
 def append_event(task_id, payload):
-    with history._lock:
+    with history.db_lock():
         suffix=' FOR UPDATE' if hasattr(history._conn,'connection') else ''
         owner=history._conn.execute('SELECT worker_id FROM tasks WHERE task_id=?'+suffix,(task_id,)).fetchone()
         if current_worker_id.get() and (not owner or owner['worker_id']!=current_worker_id.get()):
@@ -163,7 +165,7 @@ def append_event(task_id, payload):
 
 
 def prepare_resume(task_id, identity, *, worker_id=""):
-    with history._lock:
+    with history.db_lock():
         cursor = history._conn.execute(
             "UPDATE tasks SET status='queued',worker_id=?,resume_requested=1,queued_at=?,error_code='',error_message='',finished_at=NULL "
             "WHERE task_id=? AND user_id=? AND tenant_id=? AND status IN ('failed','interrupted')",
@@ -174,7 +176,7 @@ def prepare_resume(task_id, identity, *, worker_id=""):
 
 
 def get_events(task_id, after=0, limit=500):
-    with history._lock:
+    with history.db_lock():
         rows = history._conn.execute(
             "SELECT payload_json FROM task_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
             (task_id, after, limit),
@@ -185,7 +187,7 @@ def get_events(task_id, after=0, limit=500):
 
 def interrupt_unfinished():
     """仅单进程启动时调用；保留失败原因，不尝试重新执行有副作用的工具。"""
-    with history._lock:
+    with history.db_lock():
         history._conn.execute(
             "UPDATE tasks SET status='interrupted', finished_at=?, error_code='SERVICE_RESTART', "
             "error_message='服务已重启，任务中断，请重新提交' "

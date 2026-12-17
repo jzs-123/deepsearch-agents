@@ -140,9 +140,9 @@ def _filter_miss_message(kb: str, filter_spec: dict, pipeline) -> str:
     return f"知识库 {kb} 中{hint}"
 
 
-def _emit_search_sources(question: str, pipeline: RagPipeline, results: list, gate_score: float) -> None:
-    """把检索原文作为结构化事件交给前端，不依赖模型转述。"""
-    monitor.report_rag_sources(
+def _emit_search_sources(question: str, pipeline: RagPipeline, results: list, gate_score: float) -> list[str]:
+    """把检索原文作为结构化事件交给前端，并返回登记后的 source_id 列表。"""
+    source_ids = monitor.report_rag_sources(
         {
             "kb": pipeline.kb,
             "question": question,
@@ -165,34 +165,42 @@ def _emit_search_sources(question: str, pipeline: RagPipeline, results: list, ga
             ],
         }
     )
+    return list(source_ids) if isinstance(source_ids, (list, tuple)) else []
 
 
-def _emit_answer_sources(question: str, pipeline: RagPipeline, answer) -> None:
-    """上报实际送入答案生成器的上下文片段。"""
+def _emit_answer_sources(question: str, pipeline: RagPipeline, answer) -> dict[int, str]:
+    """上报实际送入答案生成器的上下文片段，并返回按引用序号索引的 source_id 映射。"""
     gate_score = float(answer.debug.get("gate_score", 0.0) or 0.0)
-    monitor.report_rag_sources(
+    payload_sources = [
+        {
+            "rank": context.get("index", index),
+            "source": context.get("source", ""),
+            "source_path": "",
+            "chunk_index": context.get("chunk_index", 0),
+            "heading": context.get("heading", ""),
+            "score": context.get("score", 0),
+            "dense_score": None,
+            "text": str(context.get("text", ""))[:1200],
+            "metadata": context.get("metadata") or {},
+        }
+        for index, context in enumerate(answer.contexts, start=1)
+    ]
+    source_ids = monitor.report_rag_sources(
         {
             "kb": pipeline.kb,
             "question": question,
             "grounded": bool(answer.citations) and gate_score >= pipeline.config.min_score,
             "gate_score": round(gate_score, 4),
             "threshold": pipeline.config.min_score,
-            "sources": [
-                {
-                    "rank": context.get("index", index),
-                    "source": context.get("source", ""),
-                    "source_path": "",
-                    "chunk_index": context.get("chunk_index", 0),
-                    "heading": context.get("heading", ""),
-                    "score": context.get("score", 0),
-                    "dense_score": None,
-                    "text": str(context.get("text", ""))[:1200],
-                    "metadata": context.get("metadata") or {},
-                }
-                for index, context in enumerate(answer.contexts, start=1)
-            ],
+            "sources": payload_sources,
         }
     )
+    id_list = list(source_ids) if isinstance(source_ids, (list, tuple)) else []
+    mapping: dict[int, str] = {}
+    for item, sid in zip(payload_sources, id_list):
+        if sid:
+            mapping[int(item["rank"])] = sid
+    return mapping
 
 
 @tool
@@ -238,18 +246,21 @@ def search_knowledge_base(
         # 后者在开启重排后是「词面覆盖率/大模型打分」,尺度与 min_score 完全不同,
         # 混用会让无关问题越过阈值(同类问题见 docs/rag-self-built.md 5.10)。
         gate_score = pipeline.grounded_score(results)
-        _emit_search_sources(question, pipeline, results, gate_score)
+        source_ids = _emit_search_sources(question, pipeline, results, gate_score)
         if gate_score < pipeline.config.min_score:
             return (
                 f"知识库 {pipeline.kb} 中没有与该问题足够相关的资料"
                 f"(最高匹配度 {gate_score:.3f},低于阈值 {pipeline.config.min_score})。"
             )
 
-        blocks = [
-            f"【片段 {item.rank}】来源:{item.chunk.source}#{item.chunk.chunk_index}"
-            f" 标题:{item.chunk.heading or '-'} 匹配度:{item.score:.3f}\n{item.chunk.text}"
-            for item in results
-        ]
+        blocks = []
+        for idx, item in enumerate(results):
+            sid = source_ids[idx] if idx < len(source_ids) else ""
+            sid_part = f" source_id:{sid}" if sid else ""
+            blocks.append(
+                f"【片段 {item.rank}】来源:{item.chunk.source}#{item.chunk.chunk_index}"
+                f"{sid_part} 标题:{item.chunk.heading or '-'} 匹配度:{item.score:.3f}\n{item.chunk.text}"
+            )
         out = f"在知识库 {pipeline.kb} 中检索到 {len(results)} 个相关片段:\n\n" + "\n\n".join(blocks)
         # 改写/重试的审计信息随结果一起返回:模型与人都能看出"这次检索经历了什么"。
         # 只在真的有变体/重试时追加,保持既有输出格式与断言不被破坏。
@@ -291,7 +302,7 @@ def ask_knowledge_base(question: str, kb_name: str = "", filter_json: str = "", 
             return f"知识库 {pipeline.kb} 是空的,没有可检索的文档。"
 
         answer = pipeline.query(question, filter=filter_spec,as_of=as_of or None)
-        _emit_answer_sources(question, pipeline, answer)
+        source_id_map = _emit_answer_sources(question, pipeline, answer)
         if filter_spec and not answer.citations:
             return _filter_miss_message(pipeline.kb, filter_spec, pipeline)
         lines = [answer.answer]
@@ -299,9 +310,11 @@ def ask_knowledge_base(question: str, kb_name: str = "", filter_json: str = "", 
             lines.append("")
             lines.append("引用来源：")
             for cite in answer.citations:
+                sid = source_id_map.get(int(cite["index"]), "")
+                sid_part = f" source_id:{sid}" if sid else ""
                 lines.append(
                     f"[{cite['index']}] {cite['source']}#{cite['chunk_index']}"
-                    f"（标题:{cite['heading'] or '-'},匹配度:{cite['score']}）"
+                    f"{sid_part}（标题:{cite['heading'] or '-'},匹配度:{cite['score']}）"
                 )
         if not answer.grounded:
             lines.append(f"\n（检索调试信息:{json.dumps(answer.debug, ensure_ascii=False)}）")

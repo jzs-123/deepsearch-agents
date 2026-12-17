@@ -9,6 +9,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -18,8 +19,15 @@ from app.core.config import settings
 _db_path = Path(settings.sessions_db_path)
 _db_path.parent.mkdir(parents=True, exist_ok=True)
 
-# 线程锁，保证多协程并发写入安全
+# SQLite 单连接使用的线程锁；PostgreSQL 连接池模式下由池分配每线程独立连接，无需全局串行锁
 _lock = threading.RLock()
+
+
+def db_lock():
+    """PostgreSQL 连接池支持多线程并发借用连接；SQLite 沿用进程内可重入锁。"""
+    if hasattr(_conn, "_pool"):
+        return nullcontext()
+    return _lock
 
 
 class SessionAccessError(PermissionError):
@@ -132,7 +140,7 @@ def upsert_session(
     tenant_id: str = "default",
 ) -> None:
     """创建或更新当前 owner 的会话；同 ID 属于别人时拒绝接管。"""
-    with _lock:
+    with db_lock():
         now = _now_iso()
         cursor = _conn.execute(
             """
@@ -163,12 +171,13 @@ def save_message(
     tenant_id: str = "default",
 ) -> None:
     """保存一条对话消息。events_json 存储与该消息关联的 monitor 事件。"""
-    with _lock:
+    with db_lock():
         owned = _conn.execute(
             "SELECT 1 FROM sessions WHERE thread_id = ? AND user_id = ? AND tenant_id = ? AND deleted = 0",
             (thread_id, user_id, tenant_id),
         ).fetchone()
         if not owned:
+            _conn.rollback()
             raise SessionAccessError("会话不存在或无权访问")
         _conn.execute(
             """
@@ -191,7 +200,7 @@ def list_sessions(
     tenant_id: str = "default",
 ) -> list[dict[str, Any]]:
     """列出最近会话，按更新时间倒序。"""
-    with _lock:
+    with db_lock():
         rows = _conn.execute(
             "SELECT thread_id, title, created_at, updated_at "
             "FROM sessions WHERE user_id = ? AND tenant_id = ? AND deleted = 0 "
@@ -208,7 +217,7 @@ def get_session_messages(
     tenant_id: str = "default",
 ) -> list[dict[str, Any]]:
     """加载一个会话的所有历史消息。"""
-    with _lock:
+    with db_lock():
         rows = _conn.execute(
             "SELECT m.role, m.content, m.events_json, m.created_at "
             "FROM messages m JOIN sessions s ON s.thread_id = m.thread_id "
@@ -225,7 +234,7 @@ def get_session(
     tenant_id: str = "default",
 ) -> Optional[dict[str, Any]]:
     """获取单个会话摘要。"""
-    with _lock:
+    with db_lock():
         row = _conn.execute(
             "SELECT thread_id, title, created_at, updated_at "
             "FROM sessions WHERE thread_id = ? AND user_id = ? AND tenant_id = ? AND deleted = 0",
@@ -241,7 +250,7 @@ def delete_session(
     tenant_id: str = "default",
 ) -> bool:
     """删除一个会话及其所有消息。"""
-    with _lock:
+    with db_lock():
         cur = _conn.execute(
             "UPDATE sessions SET deleted = 1, title = '' WHERE thread_id = ? AND user_id = ? AND tenant_id = ? AND deleted = 0",
             (thread_id, user_id, tenant_id),

@@ -58,6 +58,9 @@ class Execution:
     tool_calls: int = 0
     evidence_rechecks: int = 0
     outcomes: list[dict] = field(default_factory=list)
+    used_assistants: list[str] = field(default_factory=list)
+    assistant_saved: bool = False
+    remaining_seconds: float | None = None
     evidence: dict = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
     state_path: Path | None = None
@@ -93,26 +96,52 @@ class Execution:
                 from app.api.task_store import worker_write_guard, WorkerOwnershipLost
                 try:
                     with worker_write_guard():
-                        data = {key:getattr(self,key) for key in ("model_calls","tokens","subagent_calls","tool_calls","evidence_rechecks","outcomes","cost_reserved_usd","deadline_utc")}
-                        data["evidence"] = {key:value.model_dump() for key,value in self.evidence.items()}
+                        data = {
+                            key: getattr(self, key)
+                            for key in (
+                                "model_calls",
+                                "tokens",
+                                "subagent_calls",
+                                "tool_calls",
+                                "evidence_rechecks",
+                                "outcomes",
+                                "used_assistants",
+                                "assistant_saved",
+                                "cost_reserved_usd",
+                                "deadline_utc",
+                            )
+                        }
+                        data["remaining_seconds"] = round(self.remaining(), 3)
+                        data["evidence"] = {key: value.model_dump() for key, value in self.evidence.items()}
                         temporary = self.state_path.with_suffix(".tmp")
-                        temporary.write_text(json.dumps(data,ensure_ascii=False),encoding="utf-8")
+                        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
                         temporary.replace(self.state_path)
                 except WorkerOwnershipLost:
                     return
 
-    def restore(self):
+    def restore(self, *, resume: bool = False):
         if self.state_path and self.state_path.is_file():
             from app.agent.result import SourceRef
-            data=json.loads(self.state_path.read_text(encoding="utf-8"))
-            for key in ("model_calls","tokens","subagent_calls","outcomes"):
-                setattr(self,key,data[key])
-            self.cost_reserved_usd=data.get("cost_reserved_usd",0)
-            self.tool_calls=data.get("tool_calls",0)
-            self.evidence_rechecks=data.get('evidence_rechecks',0)
-            self.deadline_utc=data.get('deadline_utc',self.deadline_utc)
-            self.deadline=time.monotonic()+max(0,self.deadline_utc-time.time())
-            self.evidence={key:SourceRef.model_validate(value) for key,value in data["evidence"].items()}
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            for key in ("model_calls", "tokens", "subagent_calls", "outcomes"):
+                setattr(self, key, data[key])
+            self.used_assistants = list(data.get("used_assistants", []))
+            self.assistant_saved = bool(data.get("assistant_saved", False))
+            self.cost_reserved_usd = data.get("cost_reserved_usd", 0)
+            self.tool_calls = data.get("tool_calls", 0)
+            self.evidence_rechecks = data.get("evidence_rechecks", 0)
+            saved_remaining = data.get("remaining_seconds")
+            self.remaining_seconds = float(saved_remaining) if saved_remaining is not None else None
+            self.deadline_utc = data.get("deadline_utc", self.deadline_utc)
+            wall_remaining = self.deadline_utc - time.time()
+            # 仅在明确 resume 且旧墙钟期限已因宕机/排队过期、但原任务尚有未用完预算时，按原剩余预算重算执行窗口。
+            if resume and wall_remaining <= 0 and self.remaining_seconds and self.remaining_seconds > 0:
+                restored_budget = min(float(settings.agent_timeout_seconds), self.remaining_seconds)
+                self.deadline_utc = time.time() + restored_budget
+                self.deadline = time.monotonic() + restored_budget
+            else:
+                self.deadline = time.monotonic() + max(0, wall_remaining)
+            self.evidence = {key: SourceRef.model_validate(value) for key, value in data["evidence"].items()}
 
     def partial(self, reason):
         successful = [x for x in self.outcomes if x["status"] == "success"]
@@ -213,7 +242,10 @@ class SubtaskMiddleware(AgentMiddleware):
             if session_token is not None:
                 reset_session_context(session_token)
             outcome["duration_seconds"] = round(time.monotonic() - started, 3)
-            scope.outcomes = [previous for previous in scope.outcomes if previous['subtask_id'] != call_id]
-            scope.outcomes.append(outcome)
+            with scope.lock:
+                if name not in scope.used_assistants:
+                    scope.used_assistants.append(name)
+                scope.outcomes = [previous for previous in scope.outcomes if previous['subtask_id'] != call_id]
+                scope.outcomes.append(outcome)
             scope.persist()
             monitor._emit("subtask_status", f"{name}：{outcome['status']}", {k: v for k, v in outcome.items() if k != "result"})

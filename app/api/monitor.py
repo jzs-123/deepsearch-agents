@@ -171,17 +171,38 @@ class ToolMonitor:
             },
         )
 
-    def report_rag_sources(self, payload: dict[str, Any]) -> None:
-        """报告一次 RAG 检索使用的结构化原文依据。"""
+    def report_rag_sources(self, payload: dict[str, Any]) -> list[str]:
+        """报告一次 RAG 检索使用的结构化原文依据，并返回按顺序登记的 source_id 列表。"""
         from app.agent.evidence import register_source
+        source_ids: list[str] = []
         for item in payload.get("sources") or []:
-            metadata=item.get("metadata") or {}
-            uri=f"rag://{payload.get('kb','')}/{item.get('source_path',item.get('source',''))}"
-            source=register_source("rag",uri,item.get("source",""),item.get("text",""),
-                locator=str(item.get("chunk_index","")), **{key:metadata[key] for key in ("document_key","revision_id","content_hash","published_at","data_updated_at","effective_from","effective_until") if key in metadata})
-            item["source_id"]=source.source_id
+            metadata = item.get("metadata") or {}
+            uri = f"rag://{payload.get('kb', '')}/{item.get('source_path', item.get('source', ''))}"
+            source = register_source(
+                "rag",
+                uri,
+                item.get("source", ""),
+                item.get("text", ""),
+                locator=str(item.get("chunk_index", "")),
+                **{
+                    key: metadata[key]
+                    for key in (
+                        "document_key",
+                        "revision_id",
+                        "content_hash",
+                        "published_at",
+                        "data_updated_at",
+                        "effective_from",
+                        "effective_until",
+                    )
+                    if key in metadata
+                },
+            )
+            item["source_id"] = source.source_id
+            source_ids.append(source.source_id)
         count = len(payload.get("sources") or [])
         self._emit("rag_sources", f"检索到 {count} 条知识库依据", payload)
+        return source_ids
 
     def report_task_cancelled(self, thread_id: Optional[str] = None) -> None:
         """报告任务已被用户取消"""

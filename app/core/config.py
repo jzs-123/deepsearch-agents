@@ -135,8 +135,8 @@ class Settings(BaseSettings):
     mysql_sql_mode: str = "TRADITIONAL"
 
     # ─── 存储路径 ─────────────────────────────────────────
-    output_dir: str = str(PROJECT_ROOT / "output")
-    updated_dir: str = str(PROJECT_ROOT / "updated")
+    output_dir: str = str(PROJECT_ROOT / "app" / "output")
+    updated_dir: str = str(PROJECT_ROOT / "app" / "updated")
     memory_db_path: str = str(PROJECT_ROOT / "app" / "data" / "memory.db")
     sessions_db_path: str = str(PROJECT_ROOT / "app" / "sessions.db")
 
@@ -194,6 +194,7 @@ class Settings(BaseSettings):
     task_queue_ttl_seconds: int = Field(600, gt=0)
     worker_concurrency: int = Field(4, gt=0)
     worker_lease_seconds: int = Field(30, ge=3)
+    worker_shutdown_grace_seconds: float = Field(15, ge=0)
     task_max_deliveries: int = Field(2, gt=0)
     source_authorities: dict[str, dict[str, list[str]]] = {}
     freshness_half_life_days: dict[str, float] = {"news":30,"inventory":1,"internal_policy":0,"general":0}
