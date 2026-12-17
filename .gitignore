@@ -3,6 +3,7 @@
 # compiled output
 /dist
 /tmp
+/output
 app/output
 app/updated
 /out-tsc
@@ -13,7 +14,6 @@ app/updated
 # tmpdir：pytest/本地探针的临时工作目录（沙箱下只能用已存在目录当 basetemp）
 # .uv-cache：pytest 等依赖的离线兜底副本
 # .agent-teams：多智能体协作的运行态状态
-# 注意：rag_data/ 与 vendor/ 已随首次提交纳入版本控制，此处不再忽略。
 tmpdir/
 .uv-cache/
 .agent-teams/
@@ -26,8 +26,8 @@ basetemp-probe.log
 tests/test_basetemp_probe.py
 # 成员调试时在仓库根留下的单字母日志(a.log … e.log 之类)
 /[a-e].log
+*.log
 # 自研 RAG 的运行时产物：每个知识库的缓存目录与全局审计目录
-# （rag_data/ 本身已纳入版本控制，所以这里必须单独排除这两类"生成物"）
 rag_data/*/.cache/
 rag_data/.audit/
 # RAG_AUDIT_DIR 指到别处时也不会污染仓库
@@ -44,14 +44,19 @@ frontend/.vite/
 
 # Python
 .venv/
-.uv-cache/
 venv/
+/venv-agent/
 env/
 .env
 __pycache__/
 *.py[cod]
 *$py.class
 *.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # profiling files
 chrome-profiler-events*.json
@@ -93,15 +98,22 @@ Thumbs.db
 app/rag/_write_probe.py
 frontend/.test-build/
 
+# 真实环境配置；示例配置允许提交
 .env.*
+*.env
 !.env.example
+!docker/.env.example
+!frontend/.env.example
 
 # 运行数据库及 SQLite 附属文件
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
+app/data/runs/
+/multiworker.env
 
 # 知识库数据，仅保留说明
 /rag_data/*
@@ -111,6 +123,9 @@ frontend/.test-build/
 /docs/knowledge_base/*
 !/docs/knowledge_base/README.md
 
-# 私人开发记录与评测数据
+# 私人开发记录、脚本与评测数据
 /.workbuddy/
 /examples/ragas_eval_set_mine.json
+/AI-Agent-面试准备.md
+/公开仓库前清理清单.md
+/migrate-claude.ps1
