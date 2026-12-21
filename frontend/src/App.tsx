@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ImperativePanelHandle } from "react-resizable-panels";
 import { toast } from "sonner";
 import { ChatComposer } from "./components/ChatComposer";
@@ -15,6 +15,41 @@ import { useDeepAgentSession } from "./hooks/useDeepAgentSession";
 import { useTheme } from "./hooks/useTheme";
 import { restoreChatTurns } from "./lib/history";
 import type { ChatTurn, UploadedItem } from "./types";
+
+const PROMPT_HISTORY_STORAGE_KEY = "deepsearch.promptHistory.v1";
+const MAX_PROMPT_HISTORY = 30;
+
+function readSavedPromptHistory(): string[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const raw = window.localStorage.getItem(PROMPT_HISTORY_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .slice(-MAX_PROMPT_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function appendPromptHistory(list: string[], prompt: string): string[] {
+  const clean = prompt.trim();
+  if (!clean) {
+    return list;
+  }
+  if (list[list.length - 1] === clean) {
+    return list;
+  }
+  return [...list, clean].slice(-MAX_PROMPT_HISTORY);
+}
 
 function createTurn(content: string): ChatTurn {
   return {
@@ -45,6 +80,8 @@ function useIsDesktop(): boolean {
 
 export default function App() {
   const [query, setQuery] = useState("");
+  const [selectedAssistants, setSelectedAssistants] = useState<string[]>([]);
+  const [savedPromptHistory, setSavedPromptHistory] = useState<string[]>(readSavedPromptHistory);
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [knowledgeBaseOpen, setKnowledgeBaseOpen] = useState(false);
@@ -125,7 +162,27 @@ export default function App() {
       })()
     : 0;
 
+  const promptHistory = useMemo(() => {
+    const merged: string[] = [];
+    for (const item of [...savedPromptHistory, ...turns.map((turn) => turn.content)]) {
+      const clean = item.trim();
+      if (!clean || merged[merged.length - 1] === clean) {
+        continue;
+      }
+      merged.push(clean);
+    }
+    return merged.slice(-MAX_PROMPT_HISTORY);
+  }, [savedPromptHistory, turns]);
+
   const handle = {
+    toggleAssistant(assistantName: string) {
+      setSelectedAssistants((previous) =>
+        previous.includes(assistantName)
+          ? previous.filter((item) => item !== assistantName)
+          : [...previous, assistantName]
+      );
+    },
+
     async submit() {
       const cleanQuery = query.trim();
       if (!cleanQuery) {
@@ -138,9 +195,18 @@ export default function App() {
       setInspectedTurnId(nextTurn.id);
       setTurns((previous) => [...previous, nextTurn]);
       setQuery("");
+      setSavedPromptHistory((previous) => {
+        const next = appendPromptHistory(previous, cleanQuery);
+        try {
+          window.localStorage.setItem(PROMPT_HISTORY_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // 忽略浏览器存储配额或隐私模式异常
+        }
+        return next;
+      });
 
       try {
-        await session.submitTask(cleanQuery);
+        await session.submitTask(cleanQuery, selectedAssistants);
         session.loadSessionList();
         toast.success("任务已启动，执行过程会实时显示在对话中");
       } catch (error) {
@@ -309,8 +375,11 @@ export default function App() {
         onSubmit={() => {
           void handle.submit();
         }}
+        onToggleAssistant={handle.toggleAssistant}
         onUpload={handle.upload}
+        promptHistory={promptHistory}
         query={query}
+        selectedAssistants={selectedAssistants}
         stagedItems={stagedItems}
         uploadedItems={session.uploadedItems}
       />

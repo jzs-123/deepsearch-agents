@@ -1,9 +1,39 @@
-import { ArrowUp, Loader2, Paperclip, Plus, Square } from "lucide-react";
+import {
+  ArrowUp,
+  Database,
+  FileSearch,
+  Globe,
+  Loader2,
+  Paperclip,
+  Plus,
+  Square
+} from "lucide-react";
 import { useRef, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { cn } from "../lib/utils";
 import type { UploadedItem } from "../types";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+
+const SUBAGENT_OPTIONS = [
+  {
+    name: "网络搜索助手",
+    shortLabel: "联网搜索",
+    description: "优先调用网络搜索助手检索互联网公开信息",
+    icon: Globe
+  },
+  {
+    name: "数据库查询助手",
+    shortLabel: "业务数据库",
+    description: "优先调用数据库查询助手查询 MySQL 药品/库存/销售数据",
+    icon: Database
+  },
+  {
+    name: "知识库助手",
+    shortLabel: "RAG 知识库",
+    description: "优先调用知识库助手检索企业内部文档",
+    icon: FileSearch
+  }
+] as const;
 
 export interface ChatComposerProps {
   isCancelling: boolean;
@@ -13,8 +43,11 @@ export interface ChatComposerProps {
   onCancel: () => void;
   onQueryChange: (value: string) => void;
   onSubmit: () => void;
+  onToggleAssistant: (assistantName: string) => void;
   onUpload: (items: UploadedItem[]) => Promise<void> | void;
+  promptHistory: string[];
   query: string;
+  selectedAssistants: string[];
   stagedItems: UploadedItem[];
   uploadedItems: UploadedItem[];
   onStagedItemsChange: (items: UploadedItem[]) => void;
@@ -40,23 +73,111 @@ export function ChatComposer({
   onQueryChange,
   onStagedItemsChange,
   onSubmit,
+  onToggleAssistant,
   onUpload,
+  promptHistory,
   query,
+  selectedAssistants,
   stagedItems,
   uploadedItems
 }: ChatComposerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const historyIndexRef = useRef<number>(-1);
+  const draftQueryRef = useRef<string>("");
+  const atHistoryCursorRef = useRef<boolean>(false);
   const canSubmit = query.trim().length > 0;
+
+  const applyHistoryText = (nextText: string) => {
+    onQueryChange(nextText);
+    atHistoryCursorRef.current = true;
+    window.requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      if (textarea) {
+        const end = nextText.length;
+        textarea.setSelectionRange(end, end);
+      }
+    });
+  };
 
   const handle = {
     change(event: ChangeEvent<HTMLTextAreaElement>) {
+      historyIndexRef.current = -1;
+      atHistoryCursorRef.current = false;
       onQueryChange(event.target.value);
     },
     keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+      if (event.nativeEvent.isComposing) {
+        return;
+      }
+
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         if (!isRunning && canSubmit) {
+          historyIndexRef.current = -1;
+          draftQueryRef.current = "";
+          atHistoryCursorRef.current = false;
           onSubmit();
+        }
+        return;
+      }
+
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        return;
+      }
+
+      if (event.key === "ArrowUp") {
+        if (promptHistory.length === 0) {
+          return;
+        }
+        const textarea = event.currentTarget;
+        const selectionStart = textarea.selectionStart ?? 0;
+        const selectionEnd = textarea.selectionEnd ?? 0;
+        const collapsed = selectionStart === selectionEnd;
+
+        if (historyIndexRef.current === -1) {
+          if (query.trim().length > 0) {
+            return;
+          }
+          event.preventDefault();
+          draftQueryRef.current = query;
+          const nextIndex = promptHistory.length - 1;
+          historyIndexRef.current = nextIndex;
+          applyHistoryText(promptHistory[nextIndex]);
+          return;
+        }
+
+        const onFirstLine = query.lastIndexOf("\n", Math.max(0, selectionStart - 1)) === -1;
+        const atAutoEnd = atHistoryCursorRef.current && collapsed && selectionStart === query.length;
+        if (!onFirstLine && !atAutoEnd) {
+          return;
+        }
+
+        event.preventDefault();
+        const nextIndex = Math.max(0, historyIndexRef.current - 1);
+        historyIndexRef.current = nextIndex;
+        applyHistoryText(promptHistory[nextIndex]);
+        return;
+      }
+
+      if (event.key === "ArrowDown" && historyIndexRef.current !== -1) {
+        const textarea = event.currentTarget;
+        const selectionEnd = textarea.selectionEnd ?? 0;
+        const onLastLine = query.indexOf("\n", selectionEnd) === -1;
+        if (!onLastLine) {
+          return;
+        }
+        event.preventDefault();
+        if (historyIndexRef.current >= promptHistory.length - 1) {
+          historyIndexRef.current = -1;
+          const restored = draftQueryRef.current;
+          draftQueryRef.current = "";
+          applyHistoryText(restored);
+          atHistoryCursorRef.current = false;
+        } else {
+          const nextIndex = historyIndexRef.current + 1;
+          historyIndexRef.current = nextIndex;
+          applyHistoryText(promptHistory[nextIndex]);
         }
       }
     },
@@ -141,6 +262,7 @@ export function ChatComposer({
             onChange={handle.change}
             onKeyDown={handle.keyDown}
             placeholder="输入研究目标，或上传资料开始分析…"
+            ref={textareaRef}
             rows={2}
             value={query}
           />
@@ -184,8 +306,42 @@ export function ChatComposer({
                 <TooltipContent>上传会话附件（支持多选）</TooltipContent>
               </Tooltip>
 
+              <span aria-hidden className="mx-1 h-4 w-px bg-border" />
+
+              <div aria-label="指定优先使用的子助手" className="flex items-center gap-1" role="group">
+                {SUBAGENT_OPTIONS.map((option) => {
+                  const Icon = option.icon;
+                  const active = selectedAssistants.includes(option.name);
+                  return (
+                    <Tooltip key={option.name}>
+                      <TooltipTrigger asChild>
+                        <Button
+                          aria-label={`${option.name}${active ? "（已启用）" : ""}`}
+                          aria-pressed={active}
+                          className={cn(
+                            active
+                              ? "border border-accent/40 bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent"
+                              : "border border-transparent text-muted-foreground hover:text-foreground"
+                          )}
+                          disabled={isRunning}
+                          onClick={() => onToggleAssistant(option.name)}
+                          size="icon"
+                          variant="ghost"
+                        >
+                          <Icon className="size-4" strokeWidth={1.75} aria-hidden />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {option.shortLabel}：{option.description}
+                        {active ? "（再次点击取消）" : ""}
+                      </TooltipContent>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+
               <span className="hidden pl-2 font-mono text-[11px] text-muted-foreground sm:inline">
-                Enter 发送 · Shift + Enter 换行
+                Enter 发送 · ↑ 历史提问
               </span>
             </div>
 

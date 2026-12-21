@@ -65,14 +65,15 @@ TRANSITIONS = {
 }
 
 
-def create_task(thread_id, identity, query):
+def create_task(thread_id, identity, query, preferred_assistants=None):
     task_id = uuid.uuid4().hex
     now=history._now_iso()
+    assistants_json = json.dumps(list(preferred_assistants or []), ensure_ascii=False)
     with history.db_lock():
         history._conn.execute(
-            "INSERT INTO tasks(task_id,thread_id,user_id,tenant_id,status,query,created_at,queued_at) "
-            "VALUES(?,?,?,?, 'queued', ?,?,?)",
-            (task_id, thread_id, identity.user_id, identity.tenant_id, query, now,now),
+            "INSERT INTO tasks(task_id,thread_id,user_id,tenant_id,status,query,created_at,queued_at,preferred_assistants_json) "
+            "VALUES(?,?,?,?, 'queued', ?,?,?,?)",
+            (task_id, thread_id, identity.user_id, identity.tenant_id, query, now, now, assistants_json),
         )
         history._conn.commit()
     return task_id
@@ -117,6 +118,8 @@ def _snapshot(row):
     snapshot = dict(row)
     snapshot.pop("worker_id",None)
     snapshot["output"] = json.loads(snapshot.pop("output_json")) or None
+    raw_assistants = snapshot.pop("preferred_assistants_json", "[]") or "[]"
+    snapshot["preferred_assistants"] = json.loads(raw_assistants)
     return snapshot
 
 

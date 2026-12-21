@@ -54,16 +54,28 @@ export function loginWithApiKey(apiKey: string): Promise<{ user_id: string; tena
   });
 }
 
-export async function startTask(query: string, threadId: string): Promise<TaskResponse> {
+export async function startTask(
+  query: string,
+  threadId: string,
+  preferredAssistants?: string[]
+): Promise<TaskResponse> {
+  const payload: {
+    query: string;
+    thread_id: string;
+    preferred_assistants?: string[];
+  } = {
+    query,
+    thread_id: threadId
+  };
+  if (preferredAssistants && preferredAssistants.length > 0) {
+    payload.preferred_assistants = preferredAssistants;
+  }
   return requestJson<TaskResponse>(apiUrl("/api/task"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({
-      query,
-      thread_id: threadId
-    })
+    body: JSON.stringify(payload)
   });
 }
 

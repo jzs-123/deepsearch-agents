@@ -34,9 +34,9 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.agent.main_agent import run_deep_agent
+from app.agent.main_agent import normalize_preferred_assistants, run_deep_agent
 from app.agent.result import AgentResult, StructuredResultError
 from app.agent.runtime import error_code as dependency_error_code
 from langgraph.errors import GraphRecursionError
@@ -361,6 +361,7 @@ class TaskRequest(BaseModel):
 
     query: str
     thread_id: str = None
+    preferred_assistants: list[str] = Field(default_factory=list)
 
 
 @app.get("/api/auth/status")
@@ -414,16 +415,25 @@ def _report_status(task_id, thread_id, status, **fields):
                   {"status": status, **fields}, thread_id=thread_id)
 
 
-async def _run_task_safely(query: str, thread_id: str, identity: Identity, task_id: str, *, resume=False) -> None:
+async def _run_task_safely(
+    query: str,
+    thread_id: str,
+    identity: Identity,
+    task_id: str,
+    *,
+    resume=False,
+    preferred_assistants: list[str] | None = None,
+) -> None:
     """落盘后才报告终态；信号量由完成回调释放，覆盖启动前取消。"""
     token = task_store.current_task_id.set(task_id)
     try:
         _report_status(task_id, thread_id, "running")
+        extra_kwargs = {"preferred_assistants": preferred_assistants} if preferred_assistants else {}
         if resume:
             from app.agent.main_agent import resume_deep_agent
-            result = await resume_deep_agent(query, thread_id, identity=identity)
+            result = await resume_deep_agent(query, thread_id, identity=identity, **extra_kwargs)
         else:
-            result = await run_deep_agent(query, thread_id, identity=identity)
+            result = await run_deep_agent(query, thread_id, identity=identity, **extra_kwargs)
         snapshot = task_store.get_task(task_id, identity)
         if snapshot and snapshot["status"] == "cancelling":
             _report_status(task_id, thread_id, "cancelled")
@@ -489,6 +499,10 @@ async def run_task(request: TaskRequest, http_request: Request):
     identity = _resolve_identity(http_request.headers)
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="请输入研搜任务")
+    try:
+        preferred_assistants = normalize_preferred_assistants(request.preferred_assistants)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     thread_id = claim_session(request.thread_id or str(uuid.uuid4()), identity)
     key = task_key(thread_id, identity)
 
@@ -499,7 +513,12 @@ async def run_task(request: TaskRequest, http_request: Request):
                 previous = task_store.latest_task(thread_id, identity)
                 if previous and previous["status"] not in task_store.TERMINAL:
                     raise HTTPException(status_code=409, detail="当前会话已有任务，请先等待或取消")
-                task_id = task_store.create_task(thread_id, identity, request.query)
+                task_id = task_store.create_task(
+                    thread_id,
+                    identity,
+                    request.query,
+                    preferred_assistants=preferred_assistants,
+                )
                 try:
                     enqueue(task_id, identity)
                 except OverflowError:
@@ -527,8 +546,21 @@ async def run_task(request: TaskRequest, http_request: Request):
             raise HTTPException(status_code=429, detail="并发任务数已达上限,请稍后重试")
         await _task_semaphore.acquire()
         try:
-            task_id = task_store.create_task(thread_id, identity, request.query)
-            task = asyncio.create_task(_run_task_safely(request.query, thread_id, identity, task_id))
+            task_id = task_store.create_task(
+                thread_id,
+                identity,
+                request.query,
+                preferred_assistants=preferred_assistants,
+            )
+            task = asyncio.create_task(
+                _run_task_safely(
+                    request.query,
+                    thread_id,
+                    identity,
+                    task_id,
+                    preferred_assistants=preferred_assistants,
+                )
+            )
             active_tasks[key] = task
             task.add_done_callback(lambda finished_task: _task_done(key, finished_task, task_id, identity))
         except BaseException:
@@ -661,7 +693,16 @@ async def resume_task(task_id: str, http_request: Request):
     task_store.prepare_resume(task_id, identity)
     await _task_semaphore.acquire()
     key = task_key(snapshot["thread_id"],identity)
-    task = asyncio.create_task(_run_task_safely(snapshot["query"],snapshot["thread_id"],identity,task_id,resume=True))
+    task = asyncio.create_task(
+        _run_task_safely(
+            snapshot["query"],
+            snapshot["thread_id"],
+            identity,
+            task_id,
+            resume=True,
+            preferred_assistants=snapshot.get("preferred_assistants"),
+        )
+    )
     active_tasks[key] = task
     task.add_done_callback(lambda finished: _task_done(key,finished,task_id,identity))
     return {"status":"started", "task_id":task_id, "thread_id":snapshot["thread_id"]}

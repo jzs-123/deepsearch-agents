@@ -109,7 +109,14 @@ async def serve():
                     task_store.transition(task_id, 'interrupted', error_code='WORKER_LOST', error_message='执行进程失联，尝试恢复')
                     task_store.prepare_resume(task_id, identity, worker_id=worker_id)
                     resume = True
-                await _run_task_safely(snapshot['query'], snapshot['thread_id'], identity, task_id, resume=resume)
+                await _run_task_safely(
+                    snapshot['query'],
+                    snapshot['thread_id'],
+                    identity,
+                    task_id,
+                    resume=resume,
+                    preferred_assistants=snapshot.get('preferred_assistants'),
+                )
             finally:
                 task_store.current_worker_id.reset(worker_token)
                 task_store.worker_interruption.reset(interruption_token)

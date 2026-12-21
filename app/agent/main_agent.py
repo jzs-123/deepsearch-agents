@@ -98,18 +98,87 @@ main_agent = create_deep_agent(
     response_format=ToolStrategy(AgentResult, handle_errors=retry_structure),
 )
 
+ALLOWED_ASSISTANTS: tuple[str, ...] = (
+    network_search_agent["name"],
+    database_query_agent["name"],
+    knowledge_base_agent["name"],
+)
 
-async def run_deep_agent(task_query: str, session_id: str, identity: Identity | None = None):
+
+def normalize_preferred_assistants(assistants: list[str] | None) -> list[str]:
+    """校验并去重前端传入的子智能体偏好列表。"""
+    if not assistants:
+        return []
+    allowed = set(ALLOWED_ASSISTANTS)
+    normalized: list[str] = []
+    for item in assistants:
+        name = (item or "").strip()
+        if not name:
+            continue
+        if name not in allowed:
+            raise ValueError(f"不支持的子智能体名称: {name}")
+        if name not in normalized:
+            normalized.append(name)
+    return normalized
+
+
+def build_preferred_assistants_instruction(assistants: list[str] | None) -> str:
+    """将用户勾选的子智能体偏好格式化为运行时路由提示，不污染原始用户问题。"""
+    normalized = normalize_preferred_assistants(assistants)
+    if not normalized:
+        return ""
+    joined = "、".join(normalized)
+    return (
+        "\n    【用户指定优先使用的助手】\n"
+        f"    用户本次已显式选择：{joined}。\n"
+        "    请优先通过上述指定助手完成信息获取与核验；除非所选助手明确无法覆盖问题所需信息，否则不要随意忽略或改用其他信息获取助手。\n"
+    )
+
+
+async def run_deep_agent(
+    task_query: str,
+    session_id: str,
+    identity: Identity | None = None,
+    *,
+    preferred_assistants: list[str] | None = None,
+):
     async with checkpoint_saver() as saver:
-        return await _run_agent(task_query, session_id, identity, saver=saver)
+        return await _run_agent(
+            task_query,
+            session_id,
+            identity,
+            saver=saver,
+            preferred_assistants=preferred_assistants,
+        )
 
 
-async def resume_deep_agent(task_query: str, session_id: str, identity: Identity):
+async def resume_deep_agent(
+    task_query: str,
+    session_id: str,
+    identity: Identity,
+    *,
+    preferred_assistants: list[str] | None = None,
+):
     async with checkpoint_saver() as saver:
-        return await _run_agent(task_query, session_id, identity, saver=saver, resume=True)
+        return await _run_agent(
+            task_query,
+            session_id,
+            identity,
+            saver=saver,
+            resume=True,
+            preferred_assistants=preferred_assistants,
+        )
 
 
-async def _run_agent(task_query: str, session_id: str, identity: Identity | None = None, *, saver, resume=False):
+async def _run_agent(
+    task_query: str,
+    session_id: str,
+    identity: Identity | None = None,
+    *,
+    saver,
+    resume=False,
+    preferred_assistants: list[str] | None = None,
+):
     """
     异步流式执行主智能体
 
@@ -157,11 +226,14 @@ async def _run_agent(task_query: str, session_id: str, identity: Identity | None
                 + "\n    请优先使用工具(read_file_content)读取并参考这些文件。"
             )
 
+    preferred_instruction = build_preferred_assistants_instruction(preferred_assistants)
+
     # 工作环境指令是运行时动态补充的,约束模型只在当前会话目录读写文件
     path_instruction = f"""
     【工作环境指令】
     工作目录: {relative_session_dir_str}
     {updated_info_prompt}
+    {preferred_instruction}
 
     规则：
     1. 新生成文件必须保存到工作目录：'{relative_session_dir_str}/filename'
