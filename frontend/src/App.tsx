@@ -231,6 +231,10 @@ export default function App() {
     },
 
     inspectTurn(turnId: string) {
+      if (inspectorOpen && inspectedTurn?.id === turnId) {
+        setInspectorOpen(false);
+        return;
+      }
       setInspectedTurnId(turnId);
       setInspectorOpen(true);
     },
@@ -285,6 +289,7 @@ export default function App() {
 
       <section className="min-h-0 flex-1 overflow-y-auto" ref={streamRef}>
         <ConversationThread
+          activeInspectedTurnId={inspectorOpen ? (inspectedTurn?.id ?? null) : null}
           onInspectTurn={handle.inspectTurn}
           onUseExample={setQuery}
           turns={turns}

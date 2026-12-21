@@ -4,26 +4,21 @@ import {
   FileCode2,
   FileSearch,
   FileText,
-  GitBranch,
   Globe,
+  PanelRightClose,
   PanelRightOpen
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ChatTurn } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import {
-  deriveTurnData,
-  formatTime,
-  getThinkingDuration,
-  ThinkingTimeline
-} from "./ResearchArtifacts";
+import { deriveTurnData, formatTime, getThinkingDuration } from "./ResearchArtifacts";
 import { Alert } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Disclosure } from "./ui/collapsible";
 
 export interface ConversationThreadProps {
+  activeInspectedTurnId?: string | null;
   onUseExample: (prompt: string) => void;
   onInspectTurn?: (turnId: string) => void;
   turns: ChatTurn[];
@@ -107,14 +102,14 @@ function ThinkingLoader({ durationLabel }: { durationLabel: string }) {
 }
 
 interface AssistantMessageProps {
+  isInspecting?: boolean;
   turn: ChatTurn;
   onInspect?: () => void;
 }
 
-function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
+function AssistantMessage({ isInspecting = false, onInspect, turn }: AssistantMessageProps) {
   const { events, isRunning, result, timestamp } = turn;
   const [now, setNow] = useState(Date.now());
-  const [timelineOpen, setTimelineOpen] = useState(isRunning);
 
   useEffect(() => {
     if (!isRunning) {
@@ -158,23 +153,21 @@ function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
           </div>
 
           {onInspect ? (
-            <Button onClick={onInspect} size="sm" variant="ghost">
-              <PanelRightOpen className="size-3.5" strokeWidth={1.75} aria-hidden />
-              <span className="text-xs">右侧对照</span>
+            <Button
+              aria-pressed={isInspecting}
+              onClick={onInspect}
+              size="sm"
+              variant={isInspecting ? "secondary" : "ghost"}
+            >
+              {isInspecting ? (
+                <PanelRightClose className="size-3.5" strokeWidth={1.75} aria-hidden />
+              ) : (
+                <PanelRightOpen className="size-3.5" strokeWidth={1.75} aria-hidden />
+              )}
+              <span className="text-xs">{isInspecting ? "收起对照" : "右侧对照"}</span>
             </Button>
           ) : null}
         </div>
-
-        {/* 深度研搜过程 */}
-        <Disclosure
-          badge={`${events.length} 步`}
-          icon={<GitBranch className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
-          onOpenChange={setTimelineOpen}
-          open={timelineOpen}
-          title="深度研搜过程"
-        >
-          <ThinkingTimeline events={events} />
-        </Disclosure>
 
         {/* 结果告警说明 */}
         {warningNodes.length > 0 ? (
@@ -204,6 +197,7 @@ function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
 }
 
 export function ConversationThread({
+  activeInspectedTurnId = null,
   onInspectTurn,
   onUseExample,
   turns
@@ -291,6 +285,7 @@ export function ConversationThread({
 
         {/* AI 研搜回复 */}
         <AssistantMessage
+          isInspecting={activeInspectedTurnId === turn.id}
           onInspect={onInspectTurn ? () => onInspectTurn(turn.id) : undefined}
           turn={turn}
         />
