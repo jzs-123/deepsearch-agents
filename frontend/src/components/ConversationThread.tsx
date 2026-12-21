@@ -6,7 +6,8 @@ import {
   FileText,
   Globe,
   PanelRightClose,
-  PanelRightOpen
+  PanelRightOpen,
+  Sparkles
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -139,8 +140,11 @@ function AssistantMessage({ isInspecting = false, onInspect, turn }: AssistantMe
       initial={{ opacity: 0, y: 6 }}
       transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
     >
-      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-primary font-mono text-[11px] font-bold text-primary-foreground">
-        AI
+      <div
+        aria-label="DeepSearch Agents"
+        className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-primary text-primary-foreground"
+      >
+        <Sparkles className="size-3.5" strokeWidth={1.9} aria-hidden />
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">

@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Compass,
   Database,
   Eye,
   EyeOff,
@@ -184,8 +185,8 @@ export function AuthGate({ children }: AuthGateProps) {
           }}
         />
         <div className="relative z-10 flex items-center gap-3">
-          <div className="flex size-8 items-center justify-center rounded-md border border-white/15 bg-white text-xs font-bold tracking-tight text-zinc-950">
-            DS
+          <div className="flex size-8 items-center justify-center rounded-md border border-white/15 bg-white text-zinc-950">
+            <Compass className="size-4" strokeWidth={2} aria-hidden />
           </div>
           <div>
             <div className="font-mono text-xs font-semibold tracking-widest text-zinc-100">
@@ -231,8 +232,8 @@ export function AuthGate({ children }: AuthGateProps) {
       >
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <div className="flex items-center gap-2 lg:hidden">
-            <span className="flex size-6 items-center justify-center rounded bg-primary font-mono text-[10px] font-bold text-primary-foreground">
-              DS
+            <span className="flex size-6 items-center justify-center rounded bg-primary text-primary-foreground">
+              <Compass className="size-3.5" strokeWidth={2} aria-hidden />
             </span>
             <span className="font-medium text-foreground">深度研搜</span>
           </div>

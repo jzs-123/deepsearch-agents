@@ -1,5 +1,6 @@
 import {
   Activity,
+  Compass,
   Database,
   FileSearch,
   Globe,
@@ -125,8 +126,8 @@ export function Sidebar({
     >
       {/* 顶部品牌区 */}
       <div className="flex items-center gap-2.5 px-3.5 pt-3.5 pb-3">
-        <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary font-mono text-[11px] font-bold tracking-tight text-primary-foreground">
-          DS
+        <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+          <Compass className="size-4" strokeWidth={1.9} aria-hidden />
         </div>
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold tracking-tight text-foreground">深度研搜</div>
