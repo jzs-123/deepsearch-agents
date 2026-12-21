@@ -1,28 +1,21 @@
 import {
   ArrowUpRight,
-  BookOpenCheck,
   Database,
   FileCode2,
   FileSearch,
   FileText,
-  FolderOutput,
   GitBranch,
   Globe,
-  PanelRightOpen,
-  ShieldCheck
+  PanelRightOpen
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ChatTurn } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import {
-  AllSourcesView,
-  ArtifactShelf,
-  ClaimsListView,
   deriveTurnData,
   formatTime,
   getThinkingDuration,
-  RagSourceTracesView,
   ThinkingTimeline
 } from "./ResearchArtifacts";
 import { Alert } from "./ui/alert";
@@ -119,13 +112,9 @@ interface AssistantMessageProps {
 }
 
 function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
-  const { events, files, isRunning, result, timestamp } = turn;
+  const { events, isRunning, result, timestamp } = turn;
   const [now, setNow] = useState(Date.now());
   const [timelineOpen, setTimelineOpen] = useState(isRunning);
-  const [ragOpen, setRagOpen] = useState(true);
-  const [claimsOpen, setClaimsOpen] = useState(false);
-  const [sourcesOpen, setSourcesOpen] = useState(false);
-  const [filesOpen, setFilesOpen] = useState(files.length > 0);
 
   useEffect(() => {
     if (!isRunning) {
@@ -136,12 +125,6 @@ function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [isRunning]);
-
-  useEffect(() => {
-    if (files.length > 0) {
-      setFilesOpen(true);
-    }
-  }, [files.length]);
 
   const durationLabel = getThinkingDuration(events, timestamp, isRunning, now);
   const derived = deriveTurnData(turn);
@@ -215,56 +198,6 @@ function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
             任务完成后会在这里显示最终回复。
           </div>
         )}
-
-        {/* RAG 检索依据 */}
-        {derived.ragTraces.length > 0 ? (
-          <Disclosure
-            badge={`${derived.ragSourceCount} 条`}
-            icon={<FileSearch className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
-            onOpenChange={setRagOpen}
-            open={ragOpen}
-            title="检索依据"
-          >
-            <RagSourceTracesView traces={derived.ragTraces} />
-          </Disclosure>
-        ) : null}
-
-        {/* 事实核验与来源冲突 */}
-        {derived.claims.length > 0 ? (
-          <Disclosure
-            badge={`${derived.claims.length} 项`}
-            icon={<ShieldCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
-            onOpenChange={setClaimsOpen}
-            open={claimsOpen}
-            title="事实核验与来源冲突"
-          >
-            <ClaimsListView claims={derived.claims} />
-          </Disclosure>
-        ) : null}
-
-        {/* 全部引用依据 */}
-        {derived.sources.length > 0 ? (
-          <Disclosure
-            badge={`${derived.sources.length} 条`}
-            icon={<BookOpenCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
-            onOpenChange={setSourcesOpen}
-            open={sourcesOpen}
-            title="全部引用依据"
-          >
-            <AllSourcesView sources={derived.sources} />
-          </Disclosure>
-        ) : null}
-
-        {/* 输出文件 */}
-        <Disclosure
-          badge={`${files.length} 个`}
-          icon={<FolderOutput className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
-          onOpenChange={setFilesOpen}
-          open={filesOpen}
-          title="输出文件"
-        >
-          <ArtifactShelf files={files} />
-        </Disclosure>
       </div>
     </motion.article>
   );
