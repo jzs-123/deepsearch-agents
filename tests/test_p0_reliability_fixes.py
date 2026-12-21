@@ -282,3 +282,11 @@ def test_server_paths_and_bounded_lock_pool_and_deprecated_cleanup(monkeypatch):
         except Exception:
             pass
     assert any(issubclass(item.category, DeprecationWarning) for item in caught)
+
+
+def test_model_gateway_resolves_system_proxy_and_bypasses_loopback(monkeypatch):
+    monkeypatch.setattr(gateway, "getproxies", lambda: {"https": "http://127.0.0.1:7890", "http": "http://127.0.0.1:7890"})
+    monkeypatch.setattr(gateway, "proxy_bypass", lambda host: False)
+    assert gateway._resolve_proxy_for_url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions") == "http://127.0.0.1:7890"
+    assert gateway._resolve_proxy_for_url("http://127.0.0.1:8000/v1/chat/completions") is None
+    assert gateway._resolve_proxy_for_url("http://localhost:11434/v1/chat/completions") is None

@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
@@ -225,11 +226,45 @@ def retry_delay(response, attempt):
 
 
 _TRANSIENT = {408, 409, 429}
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _resolve_proxy_for_url(url: str) -> str | None:
+    """读取环境变量或系统代理；本机回环地址与命中 NO_PROXY/系统例外列表的地址保持直连。"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not host or host in _LOOPBACK_HOSTS:
+        return None
+    try:
+        if proxy_bypass(host):
+            return None
+    except Exception:
+        pass
+    proxies = getproxies()
+    scheme = (parsed.scheme or "https").lower()
+    proxy_url = proxies.get(scheme) or proxies.get("https") or proxies.get("http") or proxies.get("all")
+    if proxy_url and "://" not in proxy_url:
+        proxy_url = f"http://{proxy_url}"
+    return proxy_url or None
 
 
 class GovernedTransport(httpx.BaseTransport):
     def __init__(self, transport=None):
+        self._custom_transport = transport is not None
         self.transport = transport or httpx.HTTPTransport(retries=0)
+        self._proxy_transports: dict[str, httpx.HTTPTransport] = {}
+
+    def _select_transport(self, request: httpx.Request) -> httpx.BaseTransport:
+        if self._custom_transport:
+            return self.transport
+        proxy_url = _resolve_proxy_for_url(str(request.url))
+        if not proxy_url:
+            return self.transport
+        cached = self._proxy_transports.get(proxy_url)
+        if cached is None:
+            cached = httpx.HTTPTransport(retries=0, proxy=proxy_url)
+            self._proxy_transports[proxy_url] = cached
+        return cached
 
     def handle_request(self, request):
         request, provider, user, tokens = prepare(request)
@@ -258,7 +293,7 @@ class GovernedTransport(httpx.BaseTransport):
                 is_stream = bool(data.get("stream"))
                 charge(tokens, data.get("max_completion_tokens", data.get("max_tokens", 0)))
                 set_timeout(request)
-                response = self.transport.handle_request(request)
+                response = self._select_transport(request).handle_request(request)
                 if not (is_stream and response.status_code < 400):
                     response.read()
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
@@ -285,11 +320,28 @@ class GovernedTransport(httpx.BaseTransport):
 
     def close(self):
         self.transport.close()
+        for proxy_transport in self._proxy_transports.values():
+            proxy_transport.close()
+        self._proxy_transports.clear()
 
 
 class GovernedAsyncTransport(httpx.AsyncBaseTransport):
     def __init__(self, transport=None):
+        self._custom_transport = transport is not None
         self.transport = transport or httpx.AsyncHTTPTransport(retries=0)
+        self._proxy_transports: dict[str, httpx.AsyncHTTPTransport] = {}
+
+    def _select_transport(self, request: httpx.Request) -> httpx.AsyncBaseTransport:
+        if self._custom_transport:
+            return self.transport
+        proxy_url = _resolve_proxy_for_url(str(request.url))
+        if not proxy_url:
+            return self.transport
+        cached = self._proxy_transports.get(proxy_url)
+        if cached is None:
+            cached = httpx.AsyncHTTPTransport(retries=0, proxy=proxy_url)
+            self._proxy_transports[proxy_url] = cached
+        return cached
 
     async def handle_async_request(self, request):
         request, provider, user, tokens = prepare(request)
@@ -326,7 +378,7 @@ class GovernedAsyncTransport(httpx.AsyncBaseTransport):
                 charge(tokens, data.get("max_completion_tokens", data.get("max_tokens", 0)))
                 set_timeout(request)
                 async with asyncio.timeout(min(settings.llm_request_timeout_seconds, remaining())):
-                    response = await self.transport.handle_async_request(request)
+                    response = await self._select_transport(request).handle_async_request(request)
                     if not (is_stream and response.status_code < 400):
                         await response.aread()
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
@@ -356,6 +408,9 @@ class GovernedAsyncTransport(httpx.AsyncBaseTransport):
 
     async def aclose(self):
         await self.transport.aclose()
+        for proxy_transport in self._proxy_transports.values():
+            await proxy_transport.aclose()
+        self._proxy_transports.clear()
 
 
 def sync_client():
