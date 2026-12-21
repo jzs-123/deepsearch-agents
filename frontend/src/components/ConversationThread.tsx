@@ -1,519 +1,373 @@
 import {
-  BranchesOutlined,
-  CheckCircleOutlined,
-  ClockCircleOutlined,
-  CloseCircleOutlined,
-  CloudServerOutlined,
-  DatabaseOutlined,
-  DownloadOutlined,
-  FileMarkdownOutlined,
-  FilePdfOutlined,
-  FileSearchOutlined,
-  FileTextOutlined,
-  StopOutlined,
-  ToolOutlined,
-} from "@ant-design/icons";
-import { Alert, Button, Tooltip } from "antd";
-import { useEffect, useRef, useState } from "react";
-import { getDownloadUrl } from "../lib/api";
+  ArrowUpRight,
+  BookOpenCheck,
+  Database,
+  FileCode2,
+  FileSearch,
+  FileText,
+  FolderOutput,
+  GitBranch,
+  Globe,
+  PanelRightOpen,
+  ShieldCheck
+} from "lucide-react";
+import { motion } from "motion/react";
+import { useEffect, useState, type ReactNode } from "react";
+import type { ChatTurn } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import type { AgentOutput, ChatTurn, MonitorMessage, OutputFile, RagSourceTrace } from "../types";
+import {
+  AllSourcesView,
+  ArtifactShelf,
+  ClaimsListView,
+  deriveTurnData,
+  formatTime,
+  getThinkingDuration,
+  RagSourceTracesView,
+  ThinkingTimeline
+} from "./ResearchArtifacts";
+import { Alert } from "./ui/alert";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Disclosure } from "./ui/collapsible";
 
-interface ConversationThreadProps {
+export interface ConversationThreadProps {
   onUseExample: (prompt: string) => void;
+  onInspectTurn?: (turnId: string) => void;
   turns: ChatTurn[];
 }
 
 const TASK_EXAMPLES = [
   {
-    tool: "网络搜索工具",
+    tool: "网络搜索",
     title: "联网趋势研判",
     prompt:
       "请使用网络搜索工具，检索 2026 年跨境电商 AI 客服趋势，列出 5 条关键变化，并附上来源链接。",
-    icon: <CloudServerOutlined aria-hidden />,
+    icon: Globe
   },
   {
-    tool: "数据库查询工具",
+    tool: "业务数据库",
     title: "药品库存排查",
     prompt:
       "请使用数据库查询工具，查询库存大于 100 的药品，按库存量升序列出药品名称、批次号、仓库位置和过期日期。",
-    icon: <DatabaseOutlined aria-hidden />,
+    icon: Database
   },
   {
-    tool: "内部知识库",
+    tool: "自研 RAG 知识库",
     title: "内部文档问答",
     prompt:
       "请使用知识库助手，查询公司内部白皮书中关于品类策略的内容，并整理成三条可执行建议。",
-    icon: <FileSearchOutlined aria-hidden />,
+    icon: FileSearch
   },
   {
-    tool: "文件读取工具",
+    tool: "附件分析",
     title: "上传文件分析",
     prompt:
       "请使用文件读取工具，读取我上传的文件，提炼核心观点、风险点和待补充信息，并给出下一步分析计划。",
-    icon: <FileTextOutlined aria-hidden />,
+    icon: FileText
   },
   {
-    tool: "Markdown/PDF 工具",
-    title: "生成交付报告",
+    tool: "报告交付",
+    title: "生成 Markdown / PDF",
     prompt:
       "请使用 Markdown 文档生成工具和 Markdown 转 PDF 工具，基于本次调研结果生成一份 Markdown 报告，并转换成 PDF 保存到当前工作目录。",
-    icon: <FileMarkdownOutlined aria-hidden />,
-  },
+    icon: FileCode2
+  }
 ];
-
-function formatTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return "--:--";
-  }
-  return date.toLocaleTimeString("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatBytes(value: number): string {
-  if (value < 1024) {
-    return `${value} B`;
-  }
-  if (value < 1024 * 1024) {
-    return `${(value / 1024).toFixed(1)} KB`;
-  }
-  return `${(value / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function parseTime(value: string): number | null {
-  const time = new Date(value).getTime();
-  return Number.isNaN(time) ? null : time;
-}
-
-function formatDuration(value: number): string {
-  const totalSeconds = Math.max(0, Math.floor(value / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const paddedMinutes = String(minutes).padStart(2, "0");
-  const paddedSeconds = String(seconds).padStart(2, "0");
-
-  if (hours > 0) {
-    return `${hours}:${paddedMinutes}:${paddedSeconds}`;
-  }
-  return `${paddedMinutes}:${paddedSeconds}`;
-}
-
-function getLastEventTime(
-  events: MonitorMessage[],
-  eventName?: string,
-): number | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (!eventName || event.event === eventName) {
-      return parseTime(event.timestamp);
-    }
-  }
-  return null;
-}
-
-function getThinkingDuration(
-  events: MonitorMessage[],
-  fallbackStart: string,
-  isRunning: boolean,
-  now: number,
-): string {
-  const startedAt =
-    (events[0] ? parseTime(events[0].timestamp) : null) ??
-    parseTime(fallbackStart) ??
-    now;
-  const finishedAt =
-    getLastEventTime(events, "task_result") ??
-    (!isRunning ? getLastEventTime(events) : null) ??
-    now;
-  return formatDuration(finishedAt - startedAt);
-}
-
-function EventIcon({ event }: { event: string }) {
-  if (event === "assistant_call") {
-    return <BranchesOutlined aria-hidden />;
-  }
-  if (event === "tool_start") {
-    return <ToolOutlined aria-hidden />;
-  }
-  if (event === "session_created") {
-    return <FileSearchOutlined aria-hidden />;
-  }
-  if (event === "task_result") {
-    return <CheckCircleOutlined aria-hidden />;
-  }
-  if (event === "task_cancelled") {
-    return <StopOutlined aria-hidden />;
-  }
-  if (event === "error") {
-    return <CloseCircleOutlined aria-hidden />;
-  }
-  return <ClockCircleOutlined aria-hidden />;
-}
-
-function FileIcon({ name }: { name: string }) {
-  if (name.endsWith(".pdf")) {
-    return <FilePdfOutlined aria-hidden />;
-  }
-  if (name.endsWith(".md")) {
-    return <FileMarkdownOutlined aria-hidden />;
-  }
-  return <FileTextOutlined aria-hidden />;
-}
-
-function ThinkingTimeline({ events }: { events: MonitorMessage[] }) {
-  const timelineRef = useRef<HTMLOListElement | null>(null);
-
-  // 移除自动滚动到底部行为，保留用户当前滚动位置
-
-  if (events.length === 0) {
-    return (
-      <div className="thinking-empty">
-        <ClockCircleOutlined aria-hidden />
-        等待后端推送执行事件
-      </div>
-    );
-  }
-
-  return (
-    <ol className="thinking-timeline" ref={timelineRef}>
-      {events.map((event, index) => (
-        <li
-          className={`thinking-event thinking-event--${event.event}`}
-          key={`${event.timestamp}-${index}`}
-        >
-          <span className="thinking-event-icon">
-            <EventIcon event={event.event} />
-          </span>
-          <div>
-            <div className="thinking-event-meta">
-              <span>{event.event}</span>
-              <time dateTime={event.timestamp}>
-                {formatTime(event.timestamp)}
-              </time>
-            </div>
-            <p>{event.message}</p>
-            {event.event === "assistant_call" ||
-            event.event === "tool_start" ? (
-              <code>{JSON.stringify(event.data)}</code>
-            ) : null}
-          </div>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function ArtifactShelf({ files }: { files: OutputFile[] }) {
-  if (files.length === 0) {
-    return (
-      <div className="artifact-empty">
-        <FileSearchOutlined aria-hidden />
-        暂无输出文件
-      </div>
-    );
-  }
-
-  return (
-    <div className="artifact-shelf">
-      {files.map((file) => (
-        <div className="artifact-card" key={file.path}>
-          <span className="artifact-icon">
-            <FileIcon name={file.name} />
-          </span>
-          <div className="artifact-copy">
-            <strong title={file.name}>{file.name}</strong>
-            <span>{formatBytes(file.size)}</span>
-          </div>
-          <Tooltip title="下载">
-            <Button
-              aria-label={`下载 ${file.name}`}
-              className="artifact-download"
-              href={getDownloadUrl(file.path)}
-              icon={<DownloadOutlined />}
-              shape="circle"
-            />
-          </Tooltip>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function isRagSourceTrace(value: unknown): value is RagSourceTrace {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-  const candidate = value as Partial<RagSourceTrace>;
-  return typeof candidate.kb === "string" && Array.isArray(candidate.sources);
-}
-
-function SourceTrace({ events }: { events: MonitorMessage[] }) {
-  const traces: RagSourceTrace[] = [];
-  events.forEach((event) => {
-    if (event.event === "rag_sources" && isRagSourceTrace(event.data)) {
-      traces.push(event.data);
-    }
-  });
-
-  if (traces.length === 0) {
-    return null;
-  }
-
-  const sourceCount = traces.reduce((total, trace) => total + trace.sources.length, 0);
-  return (
-    <details className="source-trace" open>
-      <summary>
-        <span>
-          <FileSearchOutlined aria-hidden />
-          检索依据
-        </span>
-        <strong>{sourceCount}</strong>
-      </summary>
-      <div className="source-trace-runs">
-        {traces.map((trace, traceIndex) => (
-          <section className="source-trace-run" key={`${trace.kb}-${trace.question}-${traceIndex}`}>
-            <div className="source-trace-meta">
-              <span>{trace.kb}</span>
-              <span className={trace.grounded ? "source-gate source-gate--pass" : "source-gate"}>
-                {trace.grounded ? "依据充分" : "低于拒答阈值"} · {trace.gate_score.toFixed(3)} / {trace.threshold.toFixed(3)}
-              </span>
-            </div>
-            <p className="source-question">{trace.question}</p>
-            <ol className="source-list">
-              {trace.sources.map((source) => (
-                <li key={`${source.source}-${source.chunk_index}-${source.rank}`}>
-                  <div className="source-heading">
-                    <strong>{source.source} #{source.chunk_index}</strong>
-                    <span>{source.heading || "无标题"}</span>
-                    <code>{source.score.toFixed(3)}</code>
-                  </div>
-                  <p>{source.text}</p>
-                </li>
-              ))}
-            </ol>
-          </section>
-        ))}
-      </div>
-    </details>
-  );
-}
 
 function ThinkingLoader({ durationLabel }: { durationLabel: string }) {
   return (
     <div
-      className="thinking-loader"
-      aria-live="polite"
       aria-label="正在生成回复"
+      aria-live="polite"
+      className="rounded-lg border border-border bg-surface/80 p-4 space-y-3"
     >
-      <div className="loader-status">
-        <span className="loader-pulse" aria-hidden />
-        <strong>正在研搜</strong>
-        <span className="loader-duration">已思考 {durationLabel}</span>
-        <span className="loader-dots" aria-hidden>
-          <i />
-          <i />
-          <i />
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <span className="relative flex size-2.5">
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-60" />
+            <span className="relative inline-flex size-2.5 rounded-full bg-accent" />
+          </span>
+          <strong className="text-sm font-medium text-foreground">正在协同研搜</strong>
+        </div>
+        <span className="font-mono text-xs text-muted-foreground tabular-nums">
+          已思考 {durationLabel}
         </span>
       </div>
-      <div className="loader-track" aria-hidden />
-      <ul className="loader-steps" aria-hidden>
-        <li>理解问题</li>
-        <li>调度工具</li>
-        <li>汇总答案</li>
-      </ul>
+
+      <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+        <motion.div
+          animate={{ x: ["-100%", "220%"] }}
+          className="h-full w-1/3 rounded-full bg-accent"
+          transition={{ duration: 1.5, ease: "easeInOut", repeat: Infinity }}
+        />
+      </div>
+
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <span>理解问题</span>
+        <span aria-hidden>·</span>
+        <span>调度助手与工具</span>
+        <span aria-hidden>·</span>
+        <span>核验并汇总答案</span>
+      </div>
     </div>
   );
 }
 
-function AssistantMessage({
-  events,
-  files,
-  isRunning,
-  result,
-  timestamp,
-}: Pick<ChatTurn, "events" | "files" | "isRunning" | "result" | "timestamp">) {
+interface AssistantMessageProps {
+  turn: ChatTurn;
+  onInspect?: () => void;
+}
+
+function AssistantMessage({ onInspect, turn }: AssistantMessageProps) {
+  const { events, files, isRunning, result, timestamp } = turn;
   const [now, setNow] = useState(Date.now());
+  const [timelineOpen, setTimelineOpen] = useState(isRunning);
+  const [ragOpen, setRagOpen] = useState(true);
+  const [claimsOpen, setClaimsOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(files.length > 0);
 
   useEffect(() => {
     if (!isRunning) {
       return;
     }
-
     const timer = window.setInterval(() => {
       setNow(Date.now());
     }, 1000);
-
     return () => window.clearInterval(timer);
   }, [isRunning]);
 
+  useEffect(() => {
+    if (files.length > 0) {
+      setFilesOpen(true);
+    }
+  }, [files.length]);
+
   const durationLabel = getThinkingDuration(events, timestamp, isRunning, now);
-  const isCancelled = events.some((event) => event.event === "task_cancelled");
-  const output = [...events].reverse().find((event) => event.event === "task_result")?.data.output as Partial<AgentOutput> | undefined;
-  const warnings = Array.isArray(output?.warnings) ? output.warnings.filter((value): value is string => typeof value === "string") : [];
+  const derived = deriveTurnData(turn);
   const syncLabel = isRunning
-    ? `生成中 · 思考 ${durationLabel}`
-    : `${isCancelled ? "已取消" : "已同步"} · 用时 ${durationLabel}`;
+    ? `生成中 · ${durationLabel}`
+    : `${derived.isCancelled ? "已取消" : "已完成"} · ${durationLabel}`;
+
+  const warningNodes: ReactNode[] = [];
+  for (let index = 0; index < derived.warnings.length; index += 1) {
+    warningNodes.push(<li key={index}>{derived.warnings[index]}</li>);
+  }
 
   return (
-    <article className="chat-message chat-message--assistant">
-      <div className="message-avatar">AI</div>
-      <div className="message-bubble">
-        <div className="message-meta">
-          <span>DeepSearch Agents</span>
-          <time>{syncLabel}</time>
+    <motion.article
+      animate={{ opacity: 1, y: 0 }}
+      className="flex items-start gap-3"
+      initial={{ opacity: 0, y: 6 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+    >
+      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-primary font-mono text-[11px] font-bold text-primary-foreground">
+        AI
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-foreground">DeepSearch Agents</span>
+            <Badge variant={isRunning ? "accent" : derived.isCancelled ? "outline" : "secondary"}>
+              {syncLabel}
+            </Badge>
+          </div>
+
+          {onInspect ? (
+            <Button onClick={onInspect} size="sm" variant="ghost">
+              <PanelRightOpen className="size-3.5" strokeWidth={1.75} aria-hidden />
+              <span className="text-xs">右侧对照</span>
+            </Button>
+          ) : null}
         </div>
 
-        <details
-          className="thinking-block"
-          open={isRunning || events.length > 0}
+        {/* 深度研搜过程 */}
+        <Disclosure
+          badge={`${events.length} 步`}
+          icon={<GitBranch className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
+          onOpenChange={setTimelineOpen}
+          open={timelineOpen}
+          title="深度研搜过程"
         >
-          <summary>
-            <span>
-              <BranchesOutlined aria-hidden />
-              深度研搜过程
-            </span>
-            <strong>{events.length}</strong>
-          </summary>
           <ThinkingTimeline events={events} />
-        </details>
+        </Disclosure>
 
-        {warnings.length > 0 && <Alert type="warning" showIcon message={output?.status === "partial" ? "部分结果，仍有待核实事项" : "结果说明"}
-          description={<ul>{warnings.map((warning,index) => <li key={index}>{warning}</li>)}</ul>} />}
+        {/* 结果告警说明 */}
+        {warningNodes.length > 0 ? (
+          <Alert
+            title={derived.output?.status === "partial" ? "部分结果，仍有待核实事项" : "结果说明"}
+            variant="warning"
+          >
+            <ul className="list-disc space-y-0.5 pl-4 text-xs text-muted-foreground">{warningNodes}</ul>
+          </Alert>
+        ) : null}
 
+        {/* 核心研搜回答 */}
         {result ? (
-          <div className="assistant-answer">
+          <div className="rounded-xl border border-border bg-background px-5 py-4 shadow-2xs">
             <MarkdownRenderer content={result} />
           </div>
+        ) : isRunning ? (
+          <ThinkingLoader durationLabel={durationLabel} />
         ) : (
-          <div className="assistant-answer assistant-answer--pending">
-            {isRunning ? (
-              <ThinkingLoader durationLabel={durationLabel} />
-            ) : (
-              "任务完成后会在这里显示最终回复。"
-            )}
+          <div className="rounded-lg border border-dashed border-border px-4 py-4 text-xs text-muted-foreground">
+            任务完成后会在这里显示最终回复。
           </div>
         )}
 
-        <SourceTrace events={events} />
-        {Array.isArray(output?.claims) && output.claims.length > 0 && <details className="thinking-block">
-          <summary>事实核验与来源冲突</summary>
-          <ul>{output.claims.map((claim,index) => <li key={index}>
-            <strong>{claim.subject} / {claim.attribute}：{claim.value}{claim.unit}</strong>
-            <p>{({high:"高",medium:"中",low:"低",unverified:"待核实"} as Record<string,string>)[claim.confidence] || "待核实"}
-              {claim.decision === "conflict" ? " · 来源冲突" : claim.decision === "superseded" ? " · 保留反证" : ""}</p>
-            <p>{Array.isArray(claim.reasons) ? claim.reasons.join("；") : ""}</p>
-            <small>依据：{claim.evidence_ids.join("、")}</small>
-          </li>)}</ul>
-        </details>}
-        {Array.isArray(output?.sources) && output.sources.length > 0 && <details className="thinking-block">
-          <summary>全部引用依据 · {output.sources.length}</summary>
-          {output.sources.map(source => <section key={source.source_id}>
-            <strong>{source.title || source.source_id}</strong>
-            <p><small>{source.source_id} · {source.type}</small></p>
-            {/^(https?):\/\//i.test(source.uri) && <a href={source.uri} target="_blank" rel="noopener noreferrer">查看原文</a>}
-            {source.locator && <pre>{source.locator}</pre>}
-            <blockquote>{source.excerpt}</blockquote>
-          </section>)}
-        </details>}
+        {/* RAG 检索依据 */}
+        {derived.ragTraces.length > 0 ? (
+          <Disclosure
+            badge={`${derived.ragSourceCount} 条`}
+            icon={<FileSearch className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
+            onOpenChange={setRagOpen}
+            open={ragOpen}
+            title="检索依据"
+          >
+            <RagSourceTracesView traces={derived.ragTraces} />
+          </Disclosure>
+        ) : null}
 
-        <details
-          className="thinking-block artifact-block"
-          open={files.length > 0}
+        {/* 事实核验与来源冲突 */}
+        {derived.claims.length > 0 ? (
+          <Disclosure
+            badge={`${derived.claims.length} 项`}
+            icon={<ShieldCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
+            onOpenChange={setClaimsOpen}
+            open={claimsOpen}
+            title="事实核验与来源冲突"
+          >
+            <ClaimsListView claims={derived.claims} />
+          </Disclosure>
+        ) : null}
+
+        {/* 全部引用依据 */}
+        {derived.sources.length > 0 ? (
+          <Disclosure
+            badge={`${derived.sources.length} 条`}
+            icon={<BookOpenCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
+            onOpenChange={setSourcesOpen}
+            open={sourcesOpen}
+            title="全部引用依据"
+          >
+            <AllSourcesView sources={derived.sources} />
+          </Disclosure>
+        ) : null}
+
+        {/* 输出文件 */}
+        <Disclosure
+          badge={`${files.length} 个`}
+          icon={<FolderOutput className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden />}
+          onOpenChange={setFilesOpen}
+          open={filesOpen}
+          title="输出文件"
         >
-          <summary>
-            <span>
-              <FileSearchOutlined aria-hidden />
-              输出文件
-            </span>
-            <strong>{files.length}</strong>
-          </summary>
           <ArtifactShelf files={files} />
-        </details>
+        </Disclosure>
       </div>
-    </article>
+    </motion.article>
   );
 }
 
 export function ConversationThread({
+  onInspectTurn,
   onUseExample,
-  turns,
+  turns
 }: ConversationThreadProps) {
   if (turns.length === 0) {
-    return (
-      <div className="conversation-empty">
-        <div className="empty-examples">
-          <div className="empty-orbit" aria-hidden>
-            <span className="orbit-core">DS</span>
-            <span className="orbit-ring orbit-ring--one">
-              <i />
+    const exampleCards: ReactNode[] = [];
+    for (const example of TASK_EXAMPLES) {
+      const Icon = example.icon;
+      exampleCards.push(
+        <button
+          className="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-surface/65 p-4 text-left transition-colors hover:border-border-strong hover:bg-surface focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
+          key={example.tool}
+          onClick={() => onUseExample(example.prompt)}
+          type="button"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+              <Icon className="size-3.5 text-foreground" strokeWidth={1.75} aria-hidden />
+              {example.tool}
             </span>
-            <span className="orbit-ring orbit-ring--two">
-              <i />
-              <i />
-            </span>
-            <span className="orbit-label orbit-label--web">WEB</span>
-            <span className="orbit-label orbit-label--data">DATA</span>
-            <span className="orbit-label orbit-label--rag">RAG</span>
+            <ArrowUpRight
+              className="size-3.5 text-muted-foreground/60 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-accent"
+              strokeWidth={1.75}
+              aria-hidden
+            />
           </div>
-          <div className="empty-examples-copy">
-            <span className="panel-kicker">START A RESEARCH RUN</span>
-            <h3>一个问题，调动整支研究团队</h3>
-            <p>
-              描述目标即可。主智能体会选择检索路径、调用工具，并把证据、过程与交付物放回这里。
+          <div className="space-y-1">
+            <strong className="block text-sm font-semibold text-foreground">{example.title}</strong>
+            <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+              {example.prompt}
+            </p>
+          </div>
+        </button>
+      );
+    }
+
+    return (
+      <div className="flex min-h-full items-center justify-center px-4 py-10 sm:px-6">
+        <motion.div
+          animate={{ opacity: 1, y: 0 }}
+          className="w-full max-w-3xl space-y-8"
+          initial={{ opacity: 0, y: 10 }}
+          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <div className="space-y-3 text-center">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 font-mono text-[11px] tracking-wider text-muted-foreground uppercase">
+              <span className="size-1.5 rounded-full bg-accent" />
+              START A RESEARCH RUN
+            </span>
+            <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl text-balance">
+              一个问题，调动整支研究团队
+            </h2>
+            <p className="mx-auto max-w-xl text-sm leading-relaxed text-muted-foreground text-pretty">
+              描述研究目标即可。主智能体会自动规划检索路径、并行调度工具，并将过程、证据链与可下载交付物沉淀在这里。
             </p>
           </div>
 
-          <div className="example-grid" aria-label="研搜任务示例">
-            {TASK_EXAMPLES.map((example) => (
-              <button
-                className="example-card"
-                key={example.tool}
-                onClick={() => onUseExample(example.prompt)}
-                type="button"
-              >
-                <span className="example-icon">{example.icon}</span>
-                <span className="example-copy">
-                  <span>{example.tool}</span>
-                  <strong>{example.title}</strong>
-                  <small>{example.prompt}</small>
-                </span>
-              </button>
-            ))}
+          <div
+            aria-label="研搜任务示例"
+            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
+          >
+            {exampleCards}
           </div>
-        </div>
+        </motion.div>
+      </div>
+    );
+  }
+
+  const turnNodes: ReactNode[] = [];
+  for (const turn of turns) {
+    turnNodes.push(
+      <div className="space-y-5" key={turn.id}>
+        {/* 用户提问气泡 */}
+        <article className="flex justify-end">
+          <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-border bg-muted/75 px-4 py-3 text-foreground sm:max-w-[75%]">
+            <div className="mb-1 flex items-center justify-end gap-2 font-mono text-[11px] text-muted-foreground">
+              <span>你</span>
+              <time className="tabular-nums" dateTime={turn.timestamp}>
+                {formatTime(turn.timestamp)}
+              </time>
+            </div>
+            <p className="text-sm leading-relaxed whitespace-pre-wrap">{turn.content}</p>
+          </div>
+        </article>
+
+        {/* AI 研搜回复 */}
+        <AssistantMessage
+          onInspect={onInspectTurn ? () => onInspectTurn(turn.id) : undefined}
+          turn={turn}
+        />
       </div>
     );
   }
 
   return (
-    <div className="conversation-thread" aria-label="聊天消息流">
-      {turns.map((turn) => (
-        <div className="conversation-turn" key={turn.id}>
-          <article className="chat-message chat-message--user">
-            <div className="message-bubble">
-              <div className="message-meta">
-                <span>你</span>
-                <time dateTime={turn.timestamp}>
-                  {formatTime(turn.timestamp)}
-                </time>
-              </div>
-              <p>{turn.content}</p>
-            </div>
-          </article>
-          <AssistantMessage
-            events={turn.events}
-            files={turn.files}
-            isRunning={turn.isRunning}
-            result={turn.result}
-            timestamp={turn.timestamp}
-          />
-        </div>
-      ))}
+    <div aria-label="聊天消息流" className="mx-auto max-w-3xl space-y-10 px-4 py-6 sm:px-6">
+      {turnNodes}
     </div>
   );
 }

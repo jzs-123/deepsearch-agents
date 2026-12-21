@@ -1,35 +1,20 @@
-import {
-  ApiOutlined,
-  BranchesOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
-  CloudServerOutlined,
-  DatabaseOutlined,
-  DeleteOutlined,
-  FileSearchOutlined,
-  HistoryOutlined,
-  PlusOutlined,
-  ToolOutlined
-} from "@ant-design/icons";
-import { Alert, App as AntApp, Button } from "antd";
 import { useEffect, useRef, useState } from "react";
+import type { ImperativePanelHandle } from "react-resizable-panels";
+import { toast } from "sonner";
 import { ChatComposer } from "./components/ChatComposer";
 import { ConversationThread } from "./components/ConversationThread";
 import { KnowledgeBaseManager } from "./components/KnowledgeBaseManager";
-import { API_BASE_URL, WS_BASE_URL } from "./lib/config";
-import { restoreChatTurns } from "./lib/history";
+import { deriveTurnData } from "./components/ResearchArtifacts";
+import { ResearchInspector } from "./components/ResearchInspector";
+import { Sidebar } from "./components/Sidebar";
+import { Topbar } from "./components/Topbar";
+import { Alert } from "./components/ui/alert";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "./components/ui/resizable";
+import { Sheet } from "./components/ui/sheet";
 import { useDeepAgentSession } from "./hooks/useDeepAgentSession";
-import type { ChatTurn, ConnectionState, UploadedItem } from "./types";
-
-function connectionLabel(state: ConnectionState): string {
-  const labels: Record<ConnectionState, string> = {
-    connecting: "连接中",
-    connected: "已连接",
-    reconnecting: "重连中",
-    closed: "已关闭"
-  };
-  return labels[state];
-}
+import { useTheme } from "./hooks/useTheme";
+import { restoreChatTurns } from "./lib/history";
+import type { ChatTurn, UploadedItem } from "./types";
 
 function createTurn(content: string): ChatTurn {
   return {
@@ -43,14 +28,37 @@ function createTurn(content: string): ChatTurn {
   };
 }
 
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : true
+  );
+
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 1024px)");
+    const listener = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
+    media.addEventListener("change", listener);
+    return () => media.removeEventListener("change", listener);
+  }, []);
+
+  return isDesktop;
+}
+
 export default function App() {
-  const { message } = AntApp.useApp();
   const [query, setQuery] = useState("");
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [knowledgeBaseOpen, setKnowledgeBaseOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
+
   const activeTurnIdRef = useRef<string | null>(null);
+  const sidebarPanelRef = useRef<ImperativePanelHandle | null>(null);
   const streamRef = useRef<HTMLElement | null>(null);
+
+  const isDesktop = useIsDesktop();
+  const { theme, toggleTheme } = useTheme();
   const session = useDeepAgentSession();
 
   useEffect(() => {
@@ -59,282 +67,316 @@ export default function App() {
       if (session.historyMessages.length === 0) {
         return;
       }
-      setTurns((previous) => previous.map((turn, index) =>
-        index === previous.length - 1 ? {
-          ...turn, files: session.files, isRunning: session.isRunning,
-          result: session.result || session.lastError || turn.result,
-          events: session.events.length ? session.events : turn.events,
-        } : turn));
-      return;
-    }
-    setTurns((previous) => {
-      return previous.map((turn) => turn.id === activeTurnId
-        ? {
-            ...turn,
-            events: session.events,
-            files: session.files,
-            isRunning: session.isRunning,
-            result: session.result || (!session.isRunning ? session.lastError : "")
-          }
-        : turn);
-    });
-  }, [session.events, session.files, session.historyMessages, session.isRunning, session.result, session.lastError]);
-
-  useEffect(() => {
-    activeTurnIdRef.current = null;
-    setTurns(restoreChatTurns(session.historyMessages));
-  }, [session.historyMessages]);
-
-  // 移除自动滚动到底部行为，保留用户当前滚动位置
-
-  async function handleSubmit() {
-    const cleanQuery = query.trim();
-    if (!cleanQuery) {
-      message.warning("请输入研搜任务");
-      return;
-    }
-
-    const nextTurn = createTurn(cleanQuery);
-    activeTurnIdRef.current = nextTurn.id;
-    setTurns((previous) => [...previous, nextTurn]);
-    setQuery("");
-
-    try {
-      await session.submitTask(cleanQuery);
-      session.loadSessionList(); // 刷新列表，让新会话立即出现
-      message.success("任务已启动，执行过程会显示在对话中");
-    } catch (error) {
       setTurns((previous) =>
-        previous.map((turn) =>
-          turn.id === nextTurn.id
+        previous.map((turn, index) =>
+          index === previous.length - 1
             ? {
                 ...turn,
-                isRunning: false,
-                result: error instanceof Error ? error.message : "任务启动失败"
+                files: session.files,
+                isRunning: session.isRunning,
+                result: session.result || session.lastError || turn.result,
+                events: session.events.length ? session.events : turn.events
               }
             : turn
         )
       );
-      message.error(error instanceof Error ? error.message : "任务启动失败");
+      return;
     }
-  }
+    setTurns((previous) =>
+      previous.map((turn) =>
+        turn.id === activeTurnId
+          ? {
+              ...turn,
+              events: session.events,
+              files: session.files,
+              isRunning: session.isRunning,
+              result: session.result || (!session.isRunning ? session.lastError : "")
+            }
+          : turn
+      )
+    );
+  }, [
+    session.events,
+    session.files,
+    session.historyMessages,
+    session.isRunning,
+    session.result,
+    session.lastError
+  ]);
 
-  async function handleCancel() {
-    try {
-      const response = await session.cancelCurrentTask();
-      message.info(response.status === "cancelling" ? "取消请求已发送，正在等待当前调用结束" : "任务已取消");
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "取消任务失败");
-    }
-  }
+  useEffect(() => {
+    activeTurnIdRef.current = null;
+    setInspectedTurnId(null);
+    setTurns(restoreChatTurns(session.historyMessages));
+  }, [session.historyMessages]);
 
-  async function handleUpload(items: UploadedItem[]) {
-    try {
-      const response = await session.uploadFiles(items);
+  const currentSessionTitle =
+    session.sessionList.find((item) => item.thread_id === session.threadId)?.title ||
+    (turns.length > 0 ? turns[0].content : "");
+
+  const inspectedTurn =
+    (inspectedTurnId ? turns.find((item) => item.id === inspectedTurnId) : null) ??
+    (turns.length > 0 ? turns[turns.length - 1] : null);
+
+  const inspectorCount = inspectedTurn
+    ? (() => {
+        const d = deriveTurnData(inspectedTurn);
+        return d.ragSourceCount + d.claims.length + d.sources.length + inspectedTurn.files.length;
+      })()
+    : 0;
+
+  const handle = {
+    async submit() {
+      const cleanQuery = query.trim();
+      if (!cleanQuery) {
+        toast.warning("请输入研搜任务");
+        return;
+      }
+
+      const nextTurn = createTurn(cleanQuery);
+      activeTurnIdRef.current = nextTurn.id;
+      setInspectedTurnId(nextTurn.id);
+      setTurns((previous) => [...previous, nextTurn]);
+      setQuery("");
+
+      try {
+        await session.submitTask(cleanQuery);
+        session.loadSessionList();
+        toast.success("任务已启动，执行过程会实时显示在对话中");
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "任务启动失败";
+        setTurns((previous) =>
+          previous.map((turn) =>
+            turn.id === nextTurn.id
+              ? {
+                  ...turn,
+                  isRunning: false,
+                  result: msg
+                }
+              : turn
+          )
+        );
+        toast.error(msg);
+      }
+    },
+
+    async cancel() {
+      try {
+        const response = await session.cancelCurrentTask();
+        toast.info(
+          response.status === "cancelling"
+            ? "取消请求已发送，正在等待当前调用结束"
+            : "任务已取消"
+        );
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "取消任务失败");
+      }
+    },
+
+    async upload(items: UploadedItem[]) {
+      try {
+        const response = await session.uploadFiles(items);
+        setStagedItems([]);
+        toast.success(`已上传 ${response.files.length} 个文件`);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "上传失败");
+      }
+    },
+
+    newSession() {
+      activeTurnIdRef.current = null;
+      setInspectedTurnId(null);
+      session.resetSession();
+      setTurns([]);
+      setQuery("");
       setStagedItems([]);
-      message.success(`已上传 ${response.files.length} 个文件`);
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "上传失败");
+      setMobileSidebarOpen(false);
+    },
+
+    async selectSession(threadId: string) {
+      activeTurnIdRef.current = null;
+      setMobileSidebarOpen(false);
+      try {
+        await session.loadSessionHistory(threadId);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "历史会话加载失败");
+      }
+    },
+
+    deleteSession(threadId: string) {
+      void session.deleteSession(threadId);
+    },
+
+    toggleSidebar() {
+      if (!isDesktop) {
+        setMobileSidebarOpen((prev) => !prev);
+        return;
+      }
+      const panel = sidebarPanelRef.current;
+      if (!panel) {
+        setSidebarOpen((prev) => !prev);
+        return;
+      }
+      if (panel.isCollapsed()) {
+        panel.expand();
+        setSidebarOpen(true);
+      } else {
+        panel.collapse();
+        setSidebarOpen(false);
+      }
+    },
+
+    toggleInspector() {
+      setInspectorOpen((prev) => !prev);
+    },
+
+    inspectTurn(turnId: string) {
+      setInspectedTurnId(turnId);
+      setInspectorOpen(true);
+    },
+
+    openKnowledgeBase() {
+      setMobileSidebarOpen(false);
+      setKnowledgeBaseOpen(true);
+    },
+
+    closeKnowledgeBase() {
+      setKnowledgeBaseOpen(false);
     }
-  }
+  };
 
-  function handleNewSession() {
-    activeTurnIdRef.current = null;
-    session.resetSession();
-    setTurns([]);
-    setQuery("");
-    setStagedItems([]);
-  }
+  const sidebarContent = (
+    <Sidebar
+      connectionState={session.connectionState}
+      onDeleteSession={handle.deleteSession}
+      onNewSession={handle.newSession}
+      onOpenKnowledgeBase={handle.openKnowledgeBase}
+      onSelectSession={(id) => {
+        void handle.selectSession(id);
+      }}
+      sessionList={session.sessionList}
+      stats={session.stats}
+      threadId={session.threadId}
+    />
+  );
 
-  async function handleLoadSession(threadId: string) {
-    activeTurnIdRef.current = null;
-    try {
-      await session.loadSessionHistory(threadId);
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "历史会话加载失败");
-    }
-  }
+  const mainCanvas = (
+    <main className="flex h-full min-w-0 flex-col bg-background">
+      <Topbar
+        connectionState={session.connectionState}
+        inspectorCount={inspectorCount}
+        inspectorOpen={inspectorOpen}
+        isRunning={session.isRunning}
+        onToggleInspector={handle.toggleInspector}
+        onToggleSidebar={handle.toggleSidebar}
+        onToggleTheme={toggleTheme}
+        sidebarOpen={isDesktop ? sidebarOpen : mobileSidebarOpen}
+        theme={theme}
+        title={currentSessionTitle}
+      />
 
-  const online = session.connectionState === "connected";
+      {session.lastError ? (
+        <div className="shrink-0 px-4 pt-3 sm:px-6">
+          <div className="mx-auto max-w-3xl">
+            <Alert title={session.lastError} variant="destructive" />
+          </div>
+        </div>
+      ) : null}
+
+      <section className="min-h-0 flex-1 overflow-y-auto" ref={streamRef}>
+        <ConversationThread
+          onInspectTurn={handle.inspectTurn}
+          onUseExample={setQuery}
+          turns={turns}
+        />
+      </section>
+
+      <ChatComposer
+        isCancelling={session.isCancelling}
+        isRunning={session.isRunning}
+        isUploading={session.isUploading}
+        onCancel={() => {
+          void handle.cancel();
+        }}
+        onNewSession={handle.newSession}
+        onQueryChange={setQuery}
+        onStagedItemsChange={setStagedItems}
+        onSubmit={() => {
+          void handle.submit();
+        }}
+        onUpload={handle.upload}
+        query={query}
+        stagedItems={stagedItems}
+        uploadedItems={session.uploadedItems}
+      />
+    </main>
+  );
 
   return (
-    <div className="chat-app-shell min-h-dvh">
-      <aside className="chat-sidebar" aria-label="会话信息">
-        <div className="sidebar-brand">
-          <span className="brand-mark" aria-hidden>
-            <i />
-            <i />
-            <i />
-          </span>
-          <div>
-            <span className="panel-kicker">DEEPSEARCH OS</span>
-            <h1>深度研搜</h1>
-            <p>多智能体研究工作台</p>
-          </div>
-        </div>
+    <div className="h-dvh w-full overflow-hidden bg-background text-foreground">
+      {isDesktop ? (
+        <ResizablePanelGroup autoSaveId="deepsearch-nova-layout-v1" direction="horizontal">
+          <ResizablePanel
+            collapsible
+            collapsedSize={0}
+            defaultSize={20}
+            maxSize={32}
+            minSize={15}
+            onCollapse={() => setSidebarOpen(false)}
+            onExpand={() => setSidebarOpen(true)}
+            order={1}
+            ref={sidebarPanelRef}
+          >
+            {sidebarContent}
+          </ResizablePanel>
+          <ResizableHandle />
 
-        <Button className="new-chat-button" block icon={<PlusOutlined />} onClick={handleNewSession}>
-          新建研搜
-        </Button>
-        <Button
-          block
-          className="kb-manage-button"
-          icon={<DatabaseOutlined />}
-          onClick={() => setKnowledgeBaseOpen(true)}
-        >
-          上传知识库
-        </Button>
+          <ResizablePanel defaultSize={inspectorOpen ? 54 : 80} minSize={38} order={2}>
+            {mainCanvas}
+          </ResizablePanel>
 
-        <div className="sidebar-thread">
-          <span className="sidebar-label">ACTIVE THREAD</span>
-          <strong className="thread-id" title={session.threadId}>
-            {session.threadId.slice(0, 8)}
-          </strong>
-          <span className="thread-signal">实时上下文已连接</span>
-        </div>
+          {inspectorOpen ? (
+            <>
+              <ResizableHandle />
+              <ResizablePanel defaultSize={26} maxSize={42} minSize={20} order={3}>
+                <ResearchInspector
+                  onClose={() => setInspectorOpen(false)}
+                  turn={inspectedTurn}
+                />
+              </ResizablePanel>
+            </>
+          ) : null}
+        </ResizablePanelGroup>
+      ) : (
+        <>
+          {mainCanvas}
+          <Sheet
+            className="max-w-[300px] p-0"
+            onOpenChange={setMobileSidebarOpen}
+            open={mobileSidebarOpen}
+            side="left"
+            title="导航与会话"
+          >
+            <div className="-mx-5 -my-4 h-[calc(100dvh-65px)]">{sidebarContent}</div>
+          </Sheet>
+          <Sheet
+            className="max-w-[420px]"
+            onOpenChange={setInspectorOpen}
+            open={inspectorOpen}
+            side="right"
+            title="研搜检查器"
+          >
+            <div className="-mx-5 -my-4 h-[calc(100dvh-65px)]">
+              <ResearchInspector
+                onClose={() => setInspectorOpen(false)}
+                turn={inspectedTurn}
+              />
+            </div>
+          </Sheet>
+        </>
+      )}
 
-        <span className="sidebar-label">SYSTEM PULSE</span>
-        <div className="sidebar-status-list">
-          <div className={`sidebar-status ${online ? "sidebar-status--online" : "sidebar-status--warn"}`}>
-            <ApiOutlined aria-hidden />
-            <span>WebSocket</span>
-            <strong>{connectionLabel(session.connectionState)}</strong>
-          </div>
-          <div className="sidebar-status">
-            <BranchesOutlined aria-hidden />
-            <span>助手调度</span>
-            <strong>{session.stats.assistantEvents}</strong>
-          </div>
-          <div className="sidebar-status">
-            <ToolOutlined aria-hidden />
-            <span>工具调用</span>
-            <strong>{session.stats.toolEvents}</strong>
-          </div>
-          <div className={session.stats.errorEvents > 0 ? "sidebar-status sidebar-status--error" : "sidebar-status"}>
-            <CloseCircleOutlined aria-hidden />
-            <span>异常</span>
-            <strong>{session.stats.errorEvents}</strong>
-          </div>
-        </div>
-
-        <div className="sidebar-section">
-          <span className="sidebar-label">
-            <HistoryOutlined aria-hidden /> RECENT THREADS
-          </span>
-          {session.sessionList.length === 0 ? (
-            <p className="history-empty">
-              暂无历史会话
-            </p>
-          ) : (
-            <ul className="history-list">
-              {session.sessionList.map((s) => (
-                <li
-                  key={s.thread_id}
-                  className={s.thread_id === session.threadId ? "history-item history-item--active" : "history-item"}
-                >
-                  <button
-                    className="history-entry"
-                    onClick={() => {
-                      if (s.thread_id !== session.threadId) {
-                        void handleLoadSession(s.thread_id);
-                      }
-                    }}
-                    type="button"
-                  >
-                    <span className="history-index" aria-hidden />
-                    <span className="history-title">
-                      {s.title || s.thread_id.slice(0, 8)}
-                    </span>
-                  </button>
-                  <button
-                    aria-label={`删除会话 ${s.title || s.thread_id.slice(0, 8)}`}
-                    className="history-delete"
-                    onClick={() => {
-                      void session.deleteSession(s.thread_id);
-                    }}
-                    type="button"
-                  >
-                    <DeleteOutlined aria-hidden />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="sidebar-section">
-          <span className="sidebar-label">AGENT NETWORK</span>
-          <ul className="agent-mini-list">
-            <li>
-              <CloudServerOutlined aria-hidden />
-              网络搜索助手
-            </li>
-            <li>
-              <DatabaseOutlined aria-hidden />
-              数据库查询助手
-            </li>
-            <li>
-              <FileSearchOutlined aria-hidden />
-              知识库助手（自研 RAG）
-            </li>
-          </ul>
-        </div>
-
-        <div className="sidebar-section sidebar-endpoints">
-          <span className="sidebar-label">ENDPOINTS</span>
-          <code>{API_BASE_URL}</code>
-          <code>{WS_BASE_URL}</code>
-        </div>
-      </aside>
-
-      <main className="chat-main">
-        <header className="chat-topbar">
-          <div>
-            <span className="panel-kicker">RESEARCH CANVAS</span>
-            <h2>把问题变成证据链</h2>
-            <p className="topbar-subtitle">检索、推理与交付，在同一条对话里完成</p>
-          </div>
-          <div className={`run-indicator ${session.isRunning ? "run-indicator--live" : ""}`}>
-            {session.isRunning ? <BranchesOutlined aria-hidden /> : <CheckCircleOutlined aria-hidden />}
-            {session.isRunning ? "研搜中" : "待命"}
-          </div>
-        </header>
-
-        {session.lastError ? (
-          <Alert
-            className="chat-alert"
-            message={session.lastError}
-            showIcon
-            type="error"
-          />
-        ) : null}
-
-        <section className="chat-stream-panel" ref={streamRef}>
-          <ConversationThread
-            onUseExample={setQuery}
-            turns={turns}
-          />
-        </section>
-
-        <ChatComposer
-          isCancelling={session.isCancelling}
-          isRunning={session.isRunning}
-          isUploading={session.isUploading}
-          onCancel={handleCancel}
-          onNewSession={handleNewSession}
-          onQueryChange={setQuery}
-          onStagedItemsChange={setStagedItems}
-          onSubmit={handleSubmit}
-          onUpload={handleUpload}
-          query={query}
-          stagedItems={stagedItems}
-          uploadedItems={session.uploadedItems}
-        />
-      </main>
-      <KnowledgeBaseManager
-        onClose={() => setKnowledgeBaseOpen(false)}
-        open={knowledgeBaseOpen}
-      />
+      <KnowledgeBaseManager onClose={handle.closeKnowledgeBase} open={knowledgeBaseOpen} />
     </div>
   );
 }

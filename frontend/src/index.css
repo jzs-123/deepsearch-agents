@@ -1,0 +1,304 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ─── shadcn/ui Nova 语义令牌：极简黑白灰 + 克制亮色点缀 ─── */
+:root {
+  color-scheme: light;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.141 0.005 285.823);
+  --surface: oklch(0.985 0.002 286.375);
+  --surface-elevated: oklch(1 0 0);
+  --muted: oklch(0.967 0.001 286.375);
+  --muted-foreground: oklch(0.552 0.016 285.938);
+  --border: oklch(0.912 0.004 286.32);
+  --border-strong: oklch(0.84 0.006 286.32);
+  --input: oklch(0.89 0.005 286.32);
+  --ring: oklch(0.546 0.215 262.881);
+
+  --primary: oklch(0.141 0.005 285.823);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.967 0.001 286.375);
+  --secondary-foreground: oklch(0.21 0.006 285.885);
+
+  /* 克制亮色点缀（仅用于状态、聚焦与语义信号） */
+  --accent: oklch(0.546 0.215 262.881);
+  --accent-foreground: oklch(0.985 0 0);
+  --accent-soft: oklch(0.955 0.025 262.881);
+  --success: oklch(0.596 0.145 163.225);
+  --success-soft: oklch(0.96 0.03 163.225);
+  --warning: oklch(0.666 0.179 58.318);
+  --warning-soft: oklch(0.968 0.032 70);
+  --destructive: oklch(0.577 0.215 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --destructive-soft: oklch(0.965 0.028 18);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.13 0.005 285.823);
+  --foreground: oklch(0.97 0.002 286.375);
+  --surface: oklch(0.165 0.005 285.823);
+  --surface-elevated: oklch(0.19 0.006 285.885);
+  --muted: oklch(0.22 0.006 285.885);
+  --muted-foreground: oklch(0.68 0.012 286.067);
+  --border: oklch(0.265 0.006 286.033);
+  --border-strong: oklch(0.34 0.008 286.033);
+  --input: oklch(0.28 0.006 286.033);
+  --ring: oklch(0.64 0.195 262.881);
+
+  --primary: oklch(0.97 0.002 286.375);
+  --primary-foreground: oklch(0.141 0.005 285.823);
+  --secondary: oklch(0.22 0.006 285.885);
+  --secondary-foreground: oklch(0.95 0.002 286.375);
+
+  --accent: oklch(0.64 0.195 262.881);
+  --accent-foreground: oklch(0.985 0 0);
+  --accent-soft: oklch(0.24 0.045 262.881);
+  --success: oklch(0.696 0.15 162.48);
+  --success-soft: oklch(0.23 0.04 162.48);
+  --warning: oklch(0.769 0.165 70.08);
+  --warning-soft: oklch(0.24 0.045 65);
+  --destructive: oklch(0.645 0.215 16.439);
+  --destructive-foreground: oklch(0.985 0 0);
+  --destructive-soft: oklch(0.24 0.05 18);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent-soft: var(--accent-soft);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-soft: var(--destructive-soft);
+
+  --font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Consolas, 'Liberation Mono', monospace;
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--background);
+    color: var(--foreground);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  /* 细腻极简滚动条 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--border-strong);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--muted-foreground);
+  }
+}
+
+/* ─── Markdown 研报排版系统 ─── */
+@layer components {
+  .prose-report {
+    font-size: 0.9375rem;
+    line-height: 1.75;
+    color: var(--foreground);
+    overflow-wrap: anywhere;
+  }
+
+  .prose-report > :first-child {
+    margin-block-start: 0;
+  }
+
+  .prose-report > :last-child {
+    margin-block-end: 0;
+  }
+
+  .prose-report h1,
+  .prose-report h2,
+  .prose-report h3,
+  .prose-report h4 {
+    color: var(--foreground);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.35;
+    margin-block: 1.35em 0.55em;
+  }
+
+  .prose-report h1 {
+    font-size: 1.35rem;
+    padding-block-end: 0.35rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .prose-report h2 {
+    font-size: 1.15rem;
+  }
+
+  .prose-report h3 {
+    font-size: 1rem;
+  }
+
+  .prose-report p {
+    margin-block: 0.75em;
+  }
+
+  .prose-report ul,
+  .prose-report ol {
+    margin-block: 0.75em;
+    padding-inline-start: 1.4em;
+  }
+
+  .prose-report ul {
+    list-style-type: disc;
+  }
+
+  .prose-report ol {
+    list-style-type: decimal;
+  }
+
+  .prose-report li {
+    margin-block: 0.3em;
+  }
+
+  .prose-report a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklch, var(--accent) 45%, transparent);
+    transition: text-decoration-color 150ms ease;
+  }
+
+  .prose-report a:hover {
+    text-decoration-color: var(--accent);
+  }
+
+  .prose-report code {
+    font-family: var(--font-mono);
+    font-size: 0.84em;
+    background-color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 0.3rem;
+    padding: 0.12em 0.38em;
+  }
+
+  .prose-report pre {
+    margin-block: 1em;
+    padding: 0.9rem 1rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--border);
+    background-color: var(--surface);
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.6;
+  }
+
+  .prose-report pre code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  .prose-report blockquote {
+    margin-block: 1em;
+    margin-inline: 0;
+    padding-inline-start: 0.95rem;
+    border-inline-start: 2px solid var(--border-strong);
+    color: var(--muted-foreground);
+  }
+
+  .prose-report hr {
+    margin-block: 1.4em;
+    border: 0;
+    border-block-start: 1px solid var(--border);
+  }
+
+  .prose-report table {
+    width: 100%;
+    margin-block: 1em;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+    display: block;
+    overflow-x: auto;
+  }
+
+  .prose-report th,
+  .prose-report td {
+    border: 1px solid var(--border);
+    padding: 0.5rem 0.75rem;
+    text-align: start;
+    vertical-align: top;
+  }
+
+  .prose-report th {
+    background-color: var(--surface);
+    font-weight: 600;
+    color: var(--foreground);
+    white-space: nowrap;
+  }
+
+  .prose-report tr:nth-child(even) td {
+    background-color: color-mix(in oklch, var(--surface) 55%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto;
+  }
+}

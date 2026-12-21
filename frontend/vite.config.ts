@@ -11,18 +11,13 @@ export default defineConfig({
           if (!id.includes("node_modules")) {
             return undefined;
           }
-          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
-            return "react-vendor";
+          if (id.includes("/@radix-ui/") || id.includes("/lucide-react/") || id.includes("/sonner/")) {
+            return "ui-vendor";
           }
-          if (
-            id.includes("/antd/") ||
-            id.includes("/@ant-design/") ||
-            id.includes("/rc-") ||
-            id.includes("/@rc-component/")
-          ) {
-            return "antd-vendor";
+          if (id.includes("/motion/") || id.includes("/framer-motion/") || id.includes("/react-resizable-panels/")) {
+            return "motion-layout-vendor";
           }
-          return "vendor";
+          return undefined;
         }
       }
     }
