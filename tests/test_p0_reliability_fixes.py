@@ -290,3 +290,67 @@ def test_model_gateway_resolves_system_proxy_and_bypasses_loopback(monkeypatch):
     assert gateway._resolve_proxy_for_url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions") == "http://127.0.0.1:7890"
     assert gateway._resolve_proxy_for_url("http://127.0.0.1:8000/v1/chat/completions") is None
     assert gateway._resolve_proxy_for_url("http://localhost:11434/v1/chat/completions") is None
+
+
+def test_model_gateway_relays_gemini_thought_signature_across_tool_turns(monkeypatch):
+    import json
+
+    monkeypatch.setattr(gateway, "gate", gateway.LocalGate())
+    monkeypatch.setattr(gateway, "_breakers", {})
+    gateway._gemini_tool_extras.clear()
+    seen_bodies = []
+
+    async def upstream(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_sig_1",
+                                        "type": "function",
+                                        "function": {"name": "search", "arguments": "{}"},
+                                        "extra_content": {"google": {"thought_signature": "sig-abc-123"}},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}}]})
+
+    async def run():
+        url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        async with httpx.AsyncClient(transport=gateway.GovernedAsyncTransport(httpx.MockTransport(upstream))) as client:
+            r1 = await client.post(url, json={"model": "gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "hi"}]})
+            assert r1.status_code == 200
+            # 第二轮模拟 langchain-openai 剥离 extra_content 后发请求
+            r2 = await client.post(
+                url,
+                json={
+                    "model": "gemini-3.5-flash-lite",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "call_sig_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}],
+                        },
+                        {"role": "tool", "tool_call_id": "call_sig_1", "content": "result"},
+                    ],
+                },
+            )
+            assert r2.status_code == 200
+
+    asyncio.run(run())
+    replayed_tc = seen_bodies[1]["messages"][1]["tool_calls"][0]
+    assert replayed_tc["extra_content"] == {"google": {"thought_signature": "sig-abc-123"}}

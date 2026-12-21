@@ -5,7 +5,7 @@ import json
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
@@ -67,6 +67,90 @@ class LocalGate:
 gate = LocalGate()
 _breakers = {}
 _breaker_lock = threading.Lock()
+
+# Gemini 3.x/4.x OpenAI 兼容层在多轮 tool_calls 时要求原样回传 extra_content.google.thought_signature，
+# 但 langchain-openai 会剥离该扩展字段；在统一传输层按 tool_call.id 有界缓存并透明回填。
+_GEMINI_HOST = "generativelanguage.googleapis.com"
+_GEMINI_THOUGHT_SIG_FALLBACK = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+_gemini_tool_extras: "OrderedDict[str, dict]" = OrderedDict()
+_gemini_extras_lock = threading.Lock()
+_GEMINI_EXTRAS_MAX = 2048
+
+
+def _is_gemini_openai_url(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower() == _GEMINI_HOST
+
+
+def _remember_gemini_tool_extras(url: str, response: httpx.Response) -> None:
+    if not _is_gemini_openai_url(url) or response.status_code >= 400:
+        return
+    try:
+        payload = response.json()
+    except Exception:
+        return
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list):
+        return
+    captured: list[tuple[str, dict]] = []
+    for choice in choices:
+        msg = choice.get("message") if isinstance(choice, dict) else None
+        tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id")
+            extra = tc.get("extra_content")
+            if isinstance(tc_id, str) and tc_id and isinstance(extra, dict) and extra:
+                captured.append((tc_id, extra))
+    if not captured:
+        return
+    with _gemini_extras_lock:
+        for tc_id, extra in captured:
+            _gemini_tool_extras[tc_id] = extra
+            _gemini_tool_extras.move_to_end(tc_id)
+        while len(_gemini_tool_extras) > _GEMINI_EXTRAS_MAX:
+            _gemini_tool_extras.popitem(last=False)
+
+
+def _inject_gemini_tool_extras(url: str, data: dict) -> bool:
+    """对发往 Gemini 的历史 assistant tool_calls 透明回填缺失的 extra_content；返回是否修改了请求体。"""
+    if not _is_gemini_openai_url(url):
+        return False
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return False
+    modified = False
+    with _gemini_extras_lock:
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            tool_calls = msg.get("tool_calls")
+            if not isinstance(tool_calls, list) or not tool_calls:
+                continue
+            has_any_sig = any(
+                isinstance(tc, dict)
+                and isinstance(tc.get("extra_content"), dict)
+                and isinstance(tc["extra_content"].get("google"), dict)
+                and bool(tc["extra_content"]["google"].get("thought_signature"))
+                for tc in tool_calls
+            )
+            for idx, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict) or tc.get("extra_content"):
+                    continue
+                tc_id = tc.get("id")
+                cached = _gemini_tool_extras.get(tc_id) if isinstance(tc_id, str) else None
+                if cached is not None:
+                    tc["extra_content"] = cached
+                    has_any_sig = True
+                    modified = True
+                elif idx == 0 and not has_any_sig:
+                    # 跨重启或缓存淘汰时，使用官方占位签名避免历史消息触发 400 校验失败。
+                    tc["extra_content"] = _GEMINI_THOUGHT_SIG_FALLBACK
+                    has_any_sig = True
+                    modified = True
+    return modified
 
 
 def circuit_enter(provider):
@@ -144,8 +228,11 @@ def prepare(request):
     # 只改模型调用的预算字段，不读取/打印 Authorization 或业务正文。
     data = _parse_json_body(request)
     output_key = "max_completion_tokens" if "max_completion_tokens" in data else "max_tokens"
+    mutated = _inject_gemini_tool_extras(str(request.url), data)
     if "messages" in data:
         data[output_key] = min(data.get(output_key) or settings.llm_max_output_tokens, settings.llm_max_output_tokens)
+        mutated = True
+    if mutated:
         request = httpx.Request(
             request.method,
             request.url,
@@ -296,6 +383,7 @@ class GovernedTransport(httpx.BaseTransport):
                 response = self._select_transport(request).handle_request(request)
                 if not (is_stream and response.status_code < 400):
                     response.read()
+                    _remember_gemini_tool_extras(str(request.url), response)
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
             except _TaskDeadlineExceeded:
                 failed = None
@@ -381,6 +469,7 @@ class GovernedAsyncTransport(httpx.AsyncBaseTransport):
                     response = await self._select_transport(request).handle_async_request(request)
                     if not (is_stream and response.status_code < 400):
                         await response.aread()
+                        _remember_gemini_tool_extras(str(request.url), response)
                 failed = True if response.status_code in _TRANSIENT or response.status_code >= 500 else (False if response.status_code < 400 else None)
             except _TaskDeadlineExceeded:
                 failed = None
