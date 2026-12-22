@@ -121,6 +121,8 @@ def _init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE tasks ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''")
     if "preferred_assistants_json" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN preferred_assistants_json TEXT NOT NULL DEFAULT '[]'")
+    if "preferred_capabilities_json" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN preferred_capabilities_json TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
 
 

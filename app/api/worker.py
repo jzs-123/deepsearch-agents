@@ -116,6 +116,7 @@ async def serve():
                     task_id,
                     resume=resume,
                     preferred_assistants=snapshot.get('preferred_assistants'),
+                    preferred_capabilities=snapshot.get('preferred_capabilities'),
                 )
             finally:
                 task_store.current_worker_id.reset(worker_token)

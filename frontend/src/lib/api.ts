@@ -57,18 +57,23 @@ export function loginWithApiKey(apiKey: string): Promise<{ user_id: string; tena
 export async function startTask(
   query: string,
   threadId: string,
-  preferredAssistants?: string[]
+  preferredAssistants?: string[],
+  preferredCapabilities?: string[]
 ): Promise<TaskResponse> {
   const payload: {
     query: string;
     thread_id: string;
     preferred_assistants?: string[];
+    preferred_capabilities?: string[];
   } = {
     query,
     thread_id: threadId
   };
   if (preferredAssistants && preferredAssistants.length > 0) {
     payload.preferred_assistants = preferredAssistants;
+  }
+  if (preferredCapabilities && preferredCapabilities.length > 0) {
+    payload.preferred_capabilities = preferredCapabilities;
   }
   return requestJson<TaskResponse>(apiUrl("/api/task"), {
     method: "POST",

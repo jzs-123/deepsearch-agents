@@ -36,7 +36,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app.agent.main_agent import normalize_preferred_assistants, run_deep_agent
+from app.agent.main_agent import (
+    normalize_preferred_assistants,
+    normalize_preferred_capabilities,
+    run_deep_agent,
+)
 from app.agent.result import AgentResult, StructuredResultError
 from app.agent.runtime import error_code as dependency_error_code
 from langgraph.errors import GraphRecursionError
@@ -362,6 +366,7 @@ class TaskRequest(BaseModel):
     query: str
     thread_id: str = None
     preferred_assistants: list[str] = Field(default_factory=list)
+    preferred_capabilities: list[str] = Field(default_factory=list)
 
 
 @app.get("/api/auth/status")
@@ -423,12 +428,17 @@ async def _run_task_safely(
     *,
     resume=False,
     preferred_assistants: list[str] | None = None,
+    preferred_capabilities: list[str] | None = None,
 ) -> None:
     """落盘后才报告终态；信号量由完成回调释放，覆盖启动前取消。"""
     token = task_store.current_task_id.set(task_id)
     try:
         _report_status(task_id, thread_id, "running")
-        extra_kwargs = {"preferred_assistants": preferred_assistants} if preferred_assistants else {}
+        extra_kwargs: dict[str, object] = {}
+        if preferred_assistants:
+            extra_kwargs["preferred_assistants"] = preferred_assistants
+        if preferred_capabilities:
+            extra_kwargs["preferred_capabilities"] = preferred_capabilities
         if resume:
             from app.agent.main_agent import resume_deep_agent
             result = await resume_deep_agent(query, thread_id, identity=identity, **extra_kwargs)
@@ -501,6 +511,7 @@ async def run_task(request: TaskRequest, http_request: Request):
         raise HTTPException(status_code=400, detail="请输入研搜任务")
     try:
         preferred_assistants = normalize_preferred_assistants(request.preferred_assistants)
+        preferred_capabilities = normalize_preferred_capabilities(request.preferred_capabilities)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     thread_id = claim_session(request.thread_id or str(uuid.uuid4()), identity)
@@ -518,6 +529,7 @@ async def run_task(request: TaskRequest, http_request: Request):
                     identity,
                     request.query,
                     preferred_assistants=preferred_assistants,
+                    preferred_capabilities=preferred_capabilities,
                 )
                 try:
                     enqueue(task_id, identity)
@@ -551,6 +563,7 @@ async def run_task(request: TaskRequest, http_request: Request):
                 identity,
                 request.query,
                 preferred_assistants=preferred_assistants,
+                preferred_capabilities=preferred_capabilities,
             )
             task = asyncio.create_task(
                 _run_task_safely(
@@ -559,6 +572,7 @@ async def run_task(request: TaskRequest, http_request: Request):
                     identity,
                     task_id,
                     preferred_assistants=preferred_assistants,
+                    preferred_capabilities=preferred_capabilities,
                 )
             )
             active_tasks[key] = task
@@ -701,6 +715,7 @@ async def resume_task(task_id: str, http_request: Request):
             task_id,
             resume=True,
             preferred_assistants=snapshot.get("preferred_assistants"),
+            preferred_capabilities=snapshot.get("preferred_capabilities"),
         )
     )
     active_tasks[key] = task

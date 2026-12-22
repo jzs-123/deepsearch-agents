@@ -81,6 +81,7 @@ function useIsDesktop(): boolean {
 export default function App() {
   const [query, setQuery] = useState("");
   const [selectedAssistants, setSelectedAssistants] = useState<string[]>([]);
+  const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
   const [savedPromptHistory, setSavedPromptHistory] = useState<string[]>(readSavedPromptHistory);
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
@@ -183,6 +184,14 @@ export default function App() {
       );
     },
 
+    toggleCapability(capabilityId: string) {
+      setSelectedCapabilities((previous) =>
+        previous.includes(capabilityId)
+          ? previous.filter((item) => item !== capabilityId)
+          : [...previous, capabilityId]
+      );
+    },
+
     async submit() {
       const cleanQuery = query.trim();
       if (!cleanQuery) {
@@ -206,7 +215,7 @@ export default function App() {
       });
 
       try {
-        await session.submitTask(cleanQuery, selectedAssistants);
+        await session.submitTask(cleanQuery, selectedAssistants, selectedCapabilities);
         session.loadSessionList();
         toast.success("任务已启动，执行过程会实时显示在对话中");
       } catch (error) {
@@ -357,7 +366,6 @@ export default function App() {
         <ConversationThread
           activeInspectedTurnId={inspectorOpen ? (inspectedTurn?.id ?? null) : null}
           onInspectTurn={handle.inspectTurn}
-          onUseExample={setQuery}
           turns={turns}
         />
       </section>
@@ -376,10 +384,12 @@ export default function App() {
           void handle.submit();
         }}
         onToggleAssistant={handle.toggleAssistant}
+        onToggleCapability={handle.toggleCapability}
         onUpload={handle.upload}
         promptHistory={promptHistory}
         query={query}
         selectedAssistants={selectedAssistants}
+        selectedCapabilities={selectedCapabilities}
         stagedItems={stagedItems}
         uploadedItems={session.uploadedItems}
       />

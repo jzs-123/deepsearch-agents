@@ -1,14 +1,4 @@
-import {
-  ArrowUpRight,
-  Database,
-  FileCode2,
-  FileSearch,
-  FileText,
-  Globe,
-  PanelRightClose,
-  PanelRightOpen,
-  Sparkles
-} from "lucide-react";
+import { PanelRightClose, PanelRightOpen, Sparkles } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ChatTurn } from "../types";
@@ -20,48 +10,9 @@ import { Button } from "./ui/button";
 
 export interface ConversationThreadProps {
   activeInspectedTurnId?: string | null;
-  onUseExample: (prompt: string) => void;
   onInspectTurn?: (turnId: string) => void;
   turns: ChatTurn[];
 }
-
-const TASK_EXAMPLES = [
-  {
-    tool: "网络搜索",
-    title: "联网趋势研判",
-    prompt:
-      "请使用网络搜索工具，检索 2026 年跨境电商 AI 客服趋势，列出 5 条关键变化，并附上来源链接。",
-    icon: Globe
-  },
-  {
-    tool: "业务数据库",
-    title: "药品库存排查",
-    prompt:
-      "请使用数据库查询工具，查询库存大于 100 的药品，按库存量升序列出药品名称、批次号、仓库位置和过期日期。",
-    icon: Database
-  },
-  {
-    tool: "自研 RAG 知识库",
-    title: "内部文档问答",
-    prompt:
-      "请使用知识库助手，查询公司内部白皮书中关于品类策略的内容，并整理成三条可执行建议。",
-    icon: FileSearch
-  },
-  {
-    tool: "附件分析",
-    title: "上传文件分析",
-    prompt:
-      "请使用文件读取工具，读取我上传的文件，提炼核心观点、风险点和待补充信息，并给出下一步分析计划。",
-    icon: FileText
-  },
-  {
-    tool: "报告交付",
-    title: "生成 Markdown / PDF",
-    prompt:
-      "请使用 Markdown 文档生成工具和 Markdown 转 PDF 工具，基于本次调研结果生成一份 Markdown 报告，并转换成 PDF 保存到当前工作目录。",
-    icon: FileCode2
-  }
-];
 
 function ThinkingLoader({ durationLabel }: { durationLabel: string }) {
   return (
@@ -203,68 +154,27 @@ function AssistantMessage({ isInspecting = false, onInspect, turn }: AssistantMe
 export function ConversationThread({
   activeInspectedTurnId = null,
   onInspectTurn,
-  onUseExample,
   turns
 }: ConversationThreadProps) {
   if (turns.length === 0) {
-    const exampleCards: ReactNode[] = [];
-    for (const example of TASK_EXAMPLES) {
-      const Icon = example.icon;
-      exampleCards.push(
-        <button
-          className="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-surface/65 p-4 text-left transition-colors hover:border-border-strong hover:bg-surface focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
-          key={example.tool}
-          onClick={() => onUseExample(example.prompt)}
-          type="button"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-              <Icon className="size-3.5 text-foreground" strokeWidth={1.75} aria-hidden />
-              {example.tool}
-            </span>
-            <ArrowUpRight
-              className="size-3.5 text-muted-foreground/60 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-accent"
-              strokeWidth={1.75}
-              aria-hidden
-            />
-          </div>
-          <div className="space-y-1">
-            <strong className="block text-sm font-semibold text-foreground">{example.title}</strong>
-            <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-              {example.prompt}
-            </p>
-          </div>
-        </button>
-      );
-    }
-
     return (
       <div className="flex min-h-full items-center justify-center px-4 py-10 sm:px-6">
         <motion.div
           animate={{ opacity: 1, y: 0 }}
-          className="w-full max-w-3xl space-y-8"
+          className="w-full max-w-2xl space-y-3 text-center"
           initial={{ opacity: 0, y: 10 }}
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         >
-          <div className="space-y-3 text-center">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 font-mono text-[11px] tracking-wider text-muted-foreground uppercase">
-              <span className="size-1.5 rounded-full bg-accent" />
-              START A RESEARCH RUN
-            </span>
-            <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl text-balance">
-              一个问题，调动整支研究团队
-            </h2>
-            <p className="mx-auto max-w-xl text-sm leading-relaxed text-muted-foreground text-pretty">
-              描述研究目标即可。主智能体会自动规划检索路径、并行调度工具，并将过程、证据链与可下载交付物沉淀在这里。
-            </p>
-          </div>
-
-          <div
-            aria-label="研搜任务示例"
-            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
-          >
-            {exampleCards}
-          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 font-mono text-[11px] tracking-wider text-muted-foreground uppercase">
+            <span className="size-1.5 rounded-full bg-accent" />
+            START A RESEARCH RUN
+          </span>
+          <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl text-balance">
+            一个问题，调动整支研究团队
+          </h2>
+          <p className="mx-auto max-w-xl text-sm leading-relaxed text-muted-foreground text-pretty">
+            描述研究目标，或在下方按需勾选检索与交付能力。主智能体会自动规划执行路径，并将过程、依据与交付物沉淀在右侧对照面板中。
+          </p>
         </motion.div>
       </div>
     );

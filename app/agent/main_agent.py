@@ -104,6 +104,11 @@ ALLOWED_ASSISTANTS: tuple[str, ...] = (
     knowledge_base_agent["name"],
 )
 
+ALLOWED_CAPABILITIES: tuple[str, ...] = (
+    "attachment_analysis",
+    "report_delivery",
+)
+
 
 def normalize_preferred_assistants(assistants: list[str] | None) -> list[str]:
     """校验并去重前端传入的子智能体偏好列表。"""
@@ -122,6 +127,23 @@ def normalize_preferred_assistants(assistants: list[str] | None) -> list[str]:
     return normalized
 
 
+def normalize_preferred_capabilities(capabilities: list[str] | None) -> list[str]:
+    """校验并去重前端传入的扩展能力偏好列表。"""
+    if not capabilities:
+        return []
+    allowed = set(ALLOWED_CAPABILITIES)
+    normalized: list[str] = []
+    for item in capabilities:
+        cap = (item or "").strip()
+        if not cap:
+            continue
+        if cap not in allowed:
+            raise ValueError(f"不支持的能力标识: {cap}")
+        if cap not in normalized:
+            normalized.append(cap)
+    return normalized
+
+
 def build_preferred_assistants_instruction(assistants: list[str] | None) -> str:
     """将用户勾选的子智能体偏好格式化为运行时路由提示，不污染原始用户问题。"""
     normalized = normalize_preferred_assistants(assistants)
@@ -135,12 +157,30 @@ def build_preferred_assistants_instruction(assistants: list[str] | None) -> str:
     )
 
 
+def build_preferred_capabilities_instruction(capabilities: list[str] | None) -> str:
+    """将用户勾选的附件分析/报告交付能力格式化为运行时执行指令。"""
+    normalized = normalize_preferred_capabilities(capabilities)
+    if not normalized:
+        return ""
+    lines: list[str] = ["\n    【用户指定开启的工作流能力】"]
+    if "attachment_analysis" in normalized:
+        lines.append(
+            "    - 附件分析：请优先使用文件读取工具（read_file_content）全面读取当前会话已上传的附件，提炼核心观点、关键数据、风险点与待补充信息；若当前工作目录尚未上传附件，请明确提示用户上传文件。"
+        )
+    if "report_delivery" in normalized:
+        lines.append(
+            "    - 报告交付：完成信息搜集与分析后，请遵循 report-authoring 规范，依次调用 Markdown 文档生成工具（generate_markdown）和 Markdown 转 PDF 工具（convert_md_to_pdf），在当前工作目录生成结构化 Markdown 与 PDF 报告，并将生成的交付文件路径加入最终 artifacts。"
+        )
+    return "\n".join(lines) + "\n"
+
+
 async def run_deep_agent(
     task_query: str,
     session_id: str,
     identity: Identity | None = None,
     *,
     preferred_assistants: list[str] | None = None,
+    preferred_capabilities: list[str] | None = None,
 ):
     async with checkpoint_saver() as saver:
         return await _run_agent(
@@ -149,6 +189,7 @@ async def run_deep_agent(
             identity,
             saver=saver,
             preferred_assistants=preferred_assistants,
+            preferred_capabilities=preferred_capabilities,
         )
 
 
@@ -158,6 +199,7 @@ async def resume_deep_agent(
     identity: Identity,
     *,
     preferred_assistants: list[str] | None = None,
+    preferred_capabilities: list[str] | None = None,
 ):
     async with checkpoint_saver() as saver:
         return await _run_agent(
@@ -167,6 +209,7 @@ async def resume_deep_agent(
             saver=saver,
             resume=True,
             preferred_assistants=preferred_assistants,
+            preferred_capabilities=preferred_capabilities,
         )
 
 
@@ -178,6 +221,7 @@ async def _run_agent(
     saver,
     resume=False,
     preferred_assistants: list[str] | None = None,
+    preferred_capabilities: list[str] | None = None,
 ):
     """
     异步流式执行主智能体
@@ -226,7 +270,10 @@ async def _run_agent(
                 + "\n    请优先使用工具(read_file_content)读取并参考这些文件。"
             )
 
-    preferred_instruction = build_preferred_assistants_instruction(preferred_assistants)
+    preferred_instruction = (
+        build_preferred_assistants_instruction(preferred_assistants)
+        + build_preferred_capabilities_instruction(preferred_capabilities)
+    )
 
     # 工作环境指令是运行时动态补充的,约束模型只在当前会话目录读写文件
     path_instruction = f"""

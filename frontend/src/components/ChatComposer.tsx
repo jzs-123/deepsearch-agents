@@ -1,7 +1,9 @@
 import {
   ArrowUp,
   Database,
+  FileCode2,
   FileSearch,
+  FileText,
   Globe,
   Loader2,
   Paperclip,
@@ -14,24 +16,41 @@ import type { UploadedItem } from "../types";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
-const SUBAGENT_OPTIONS = [
+const COMPOSER_CAPABILITY_OPTIONS = [
   {
-    name: "网络搜索助手",
+    kind: "assistant" as const,
+    id: "网络搜索助手",
     shortLabel: "联网搜索",
     description: "优先调用网络搜索助手检索互联网公开信息",
     icon: Globe
   },
   {
-    name: "数据库查询助手",
-    shortLabel: "业务数据库",
-    description: "优先调用数据库查询助手查询 MySQL 药品/库存/销售数据",
+    kind: "assistant" as const,
+    id: "数据库查询助手",
+    shortLabel: "数据库",
+    description: "优先调用数据库查询助手查询 MySQL 数据",
     icon: Database
   },
   {
-    name: "知识库助手",
-    shortLabel: "RAG 知识库",
-    description: "优先调用知识库助手检索企业内部文档",
+    kind: "assistant" as const,
+    id: "知识库助手",
+    shortLabel: "知识库",
+    description: "优先调用知识库助手检索知识库内部文档",
     icon: FileSearch
+  },
+  {
+    kind: "capability" as const,
+    id: "attachment_analysis",
+    shortLabel: "附件分析",
+    description: "优先精读已上传的会话附件并提炼核心观点与风险",
+    icon: FileText
+  },
+  {
+    kind: "capability" as const,
+    id: "report_delivery",
+    shortLabel: "生成报告",
+    description: "研搜完成后自动生成 Markdown 与 PDF 交付文档",
+    icon: FileCode2
   }
 ] as const;
 
@@ -44,10 +63,12 @@ export interface ChatComposerProps {
   onQueryChange: (value: string) => void;
   onSubmit: () => void;
   onToggleAssistant: (assistantName: string) => void;
+  onToggleCapability: (capabilityId: string) => void;
   onUpload: (items: UploadedItem[]) => Promise<void> | void;
   promptHistory: string[];
   query: string;
   selectedAssistants: string[];
+  selectedCapabilities: string[];
   stagedItems: UploadedItem[];
   uploadedItems: UploadedItem[];
   onStagedItemsChange: (items: UploadedItem[]) => void;
@@ -74,10 +95,12 @@ export function ChatComposer({
   onStagedItemsChange,
   onSubmit,
   onToggleAssistant,
+  onToggleCapability,
   onUpload,
   promptHistory,
   query,
   selectedAssistants,
+  selectedCapabilities,
   stagedItems,
   uploadedItems
 }: ChatComposerProps) {
@@ -275,8 +298,8 @@ export function ChatComposer({
             type="file"
           />
 
-          <div className="flex items-center justify-between gap-2 px-3 pb-2.5">
-            <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5">
+            <div className="flex flex-wrap items-center gap-1">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -308,72 +331,89 @@ export function ChatComposer({
 
               <span aria-hidden className="mx-1 h-4 w-px bg-border" />
 
-              <div aria-label="指定优先使用的子助手" className="flex items-center gap-1" role="group">
-                {SUBAGENT_OPTIONS.map((option) => {
+              <div
+                aria-label="可选研搜与交付能力"
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+              >
+                {COMPOSER_CAPABILITY_OPTIONS.map((option) => {
                   const Icon = option.icon;
-                  const active = selectedAssistants.includes(option.name);
+                  const active =
+                    option.kind === "assistant"
+                      ? selectedAssistants.includes(option.id)
+                      : selectedCapabilities.includes(option.id);
+                  const onClick = () => {
+                    if (option.kind === "assistant") {
+                      onToggleAssistant(option.id);
+                    } else {
+                      onToggleCapability(option.id);
+                    }
+                  };
                   return (
-                    <Tooltip key={option.name}>
+                    <Tooltip key={option.id}>
                       <TooltipTrigger asChild>
-                        <Button
-                          aria-label={`${option.name}${active ? "（已启用）" : ""}`}
+                        <button
+                          aria-label={`${option.shortLabel}${active ? "（已启用）" : ""}`}
                           aria-pressed={active}
                           className={cn(
+                            "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50",
                             active
-                              ? "border border-accent/40 bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent"
-                              : "border border-transparent text-muted-foreground hover:text-foreground"
+                              ? "border-accent/40 bg-accent-soft font-medium text-accent"
+                              : "border-border/80 bg-transparent text-muted-foreground hover:border-border-strong hover:bg-muted/60 hover:text-foreground"
                           )}
                           disabled={isRunning}
-                          onClick={() => onToggleAssistant(option.name)}
-                          size="icon"
-                          variant="ghost"
+                          onClick={onClick}
+                          type="button"
                         >
-                          <Icon className="size-4" strokeWidth={1.75} aria-hidden />
-                        </Button>
+                          <Icon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
+                          <span>{option.shortLabel}</span>
+                        </button>
                       </TooltipTrigger>
                       <TooltipContent>
-                        {option.shortLabel}：{option.description}
+                        {option.description}
                         {active ? "（再次点击取消）" : ""}
                       </TooltipContent>
                     </Tooltip>
                   );
                 })}
               </div>
-
-              <span className="hidden pl-2 font-mono text-[11px] text-muted-foreground sm:inline">
-                Enter 发送 · ↑ 历史提问
-              </span>
             </div>
 
-            <Tooltip>
-              <TooltipTrigger asChild>
-                {isRunning ? (
-                  <Button
-                    aria-label="取消当前任务"
-                    disabled={isCancelling}
-                    onClick={onCancel}
-                    size="icon"
-                    variant="destructive"
-                  >
-                    {isCancelling ? (
-                      <Loader2 className="size-4 animate-spin" aria-hidden />
-                    ) : (
-                      <Square className="size-3.5 fill-current" aria-hidden />
-                    )}
-                  </Button>
-                ) : (
-                  <Button
-                    aria-label="发送任务"
-                    disabled={!canSubmit}
-                    onClick={onSubmit}
-                    size="icon"
-                  >
-                    <ArrowUp className="size-4" strokeWidth={2} aria-hidden />
-                  </Button>
-                )}
-              </TooltipTrigger>
-              <TooltipContent>{isRunning ? "取消当前任务" : "发送任务"}</TooltipContent>
-            </Tooltip>
+            <div className="ml-auto flex items-center gap-2">
+              <span className="hidden font-mono text-[11px] text-muted-foreground xl:inline">
+                Enter 发送 · ↑ 历史
+              </span>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  {isRunning ? (
+                    <Button
+                      aria-label="取消当前任务"
+                      disabled={isCancelling}
+                      onClick={onCancel}
+                      size="icon"
+                      variant="destructive"
+                    >
+                      {isCancelling ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <Square className="size-3.5 fill-current" aria-hidden />
+                      )}
+                    </Button>
+                  ) : (
+                    <Button
+                      aria-label="发送任务"
+                      disabled={!canSubmit}
+                      onClick={onSubmit}
+                      size="icon"
+                    >
+                      <ArrowUp className="size-4" strokeWidth={2} aria-hidden />
+                    </Button>
+                  )}
+                </TooltipTrigger>
+                <TooltipContent>{isRunning ? "取消当前任务" : "发送任务"}</TooltipContent>
+              </Tooltip>
+            </div>
           </div>
         </div>
       </div>
