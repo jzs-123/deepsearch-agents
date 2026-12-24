@@ -253,3 +253,122 @@ def test_main_graph_keeps_original_query_caches_redelegation_and_presents_raw_ro
         assert query.database_run.get() is None
     finally:
         conn.close()
+
+
+def test_validate_contract_normalizes_chinese_quotes_and_unclosed_like():
+    c1 = QueryContract(
+        tables=['drugs'],
+        columns=['drugs.generic_name'],
+        where="drugs.generic_name LIKE ‘%缓释%’",
+    )
+    validate_contract('查询通用名包含缓释的药品', c1, SCHEMA)
+    assert c1.where == "drugs.generic_name LIKE '%缓释%'"
+
+    c2 = QueryContract(
+        tables=['drugs'],
+        columns=['drugs.generic_name'],
+        where="drugs.generic_name LIKE '%缓释%",
+    )
+    validate_contract('查询通用名包含缓释的药品', c2, SCHEMA)
+    assert c2.where == "drugs.generic_name LIKE '%缓释%'"
+
+
+def test_pipeline_repairs_invalid_contract_expression_once(tmp_path, monkeypatch):
+    import app.agent.sql_query as query
+    from app.api.context import set_session_context, reset_session_context
+
+    bad_contract = QueryContract(
+        tables=['drugs'],
+        columns=['drugs.generic_name'],
+        where="drugs.generic_name LIKE '未闭合字符串",
+    )
+    good_contract = QueryContract(
+        tables=['drugs'],
+        columns=['drugs.generic_name'],
+        where="drugs.generic_name LIKE '%缓释%'",
+    )
+    contracts = iter([bad_contract, good_contract])
+    calls = []
+
+    async def structured(schema, messages):
+        calls.append(schema)
+        if schema is QueryContract:
+            return next(contracts)
+        return query.SQLDraft(sql="SELECT generic_name FROM drugs WHERE generic_name LIKE '%缓释%'")
+
+    monkeypatch.setattr(query, '_structured', structured)
+    monkeypatch.setattr(query, 'get_database_schema', lambda: SCHEMA)
+    monkeypatch.setattr(query, 'execute_database_query', lambda sql: (['generic_name'], [('布洛芬缓释胶囊',)], False))
+
+    scope = query.DatabaseRun('查询通用名包含缓释的药品')
+    session_token = set_session_context(str(tmp_path))
+    token = query.database_run.set(scope)
+    try:
+        asyncio.run(query.run_database_query({'messages': [HumanMessage(content=scope.question)]}))
+        assert scope.status == 'success'
+        assert scope.row_count == 1
+        assert calls == [QueryContract, QueryContract, query.SQLDraft]
+    finally:
+        query.database_run.reset(token)
+        reset_session_context(session_token)
+
+
+def test_validate_contract_rejects_unaggregated_column_with_group_by():
+    bad_agg = QueryContract(
+        tables=['drugs', 'inventory'],
+        columns=['drugs.generic_name', 'inventory.quantity_on_hand'],
+        joins=[{'condition': 'drugs.drug_id = inventory.drug_id', 'kind': 'inner'}],
+        group_by=['drugs.generic_name'],
+        order_by=[QueryOrder(expression='SUM(inventory.quantity_on_hand)', direction='desc')],
+    )
+    with pytest.raises(ValueError, match='聚合函数'):
+        validate_contract('统计每种药品的总库存量', bad_agg, SCHEMA)
+
+    good_agg = bad_agg.model_copy(
+        update={'columns': ['drugs.generic_name', 'SUM(inventory.quantity_on_hand)']}
+    )
+    validate_contract('统计每种药品的总库存量', good_agg, SCHEMA)
+
+
+def test_validate_contract_rejects_inconsistent_tables_and_joins():
+    extra_table = QueryContract(
+        tables=['inventory', 'drugs'],
+        columns=['inventory.warehouse_location', 'COUNT(inventory.batch_number)'],
+        joins=[],
+        group_by=['inventory.warehouse_location'],
+    )
+    with pytest.raises(ValueError, match='joins'):
+        validate_contract('统计各仓库库存批次数量', extra_table, SCHEMA)
+
+    missing_table = QueryContract(
+        tables=['inventory'],
+        columns=['drugs.generic_name', 'inventory.quantity_on_hand'],
+        joins=[],
+    )
+    with pytest.raises(ValueError, match='tables'):
+        validate_contract('查询药品库存', missing_table, SCHEMA)
+
+    dup_table = QueryContract(
+        tables=['inventory', 'inventory'],
+        columns=['inventory.warehouse_location', 'SUM(inventory.quantity_on_hand)'],
+        joins=[],
+        group_by=['inventory.warehouse_location'],
+    )
+    validate_contract('统计各仓库总库存', dup_table, SCHEMA)
+    assert dup_table.tables == ['inventory']
+
+    self_dotted = QueryContract(
+        tables=['drugs.drugs'],
+        columns=['drugs.generic_name'],
+        joins=[],
+    )
+    validate_contract('查询所有药品通用名', self_dotted, SCHEMA)
+    assert self_dotted.tables == ['drugs']
+
+    cross_db = QueryContract(
+        tables=['mysql.user'],
+        columns=['drugs.generic_name'],
+        joins=[],
+    )
+    with pytest.raises(ValueError, match='不存在的表'):
+        validate_contract('查询系统用户表', cross_db, SCHEMA)

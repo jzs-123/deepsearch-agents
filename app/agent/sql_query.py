@@ -47,7 +47,10 @@ class QueryContract(BaseModel):
     limit: int | None = Field(default=None, gt=0, le=10000)
     distinct: bool = False
     response_mode: Literal["table", "analysis"] = "table"
-    clarification: str = ""
+    clarification: str = Field(
+        default="",
+        description="仅在问题存在歧义、缺失字段、涉及写操作或必须拒答时填写给用户的澄清/拒答说明；正常可执行的查询及口径修正重试时必须严格留空字符串 ''，严禁填写修改日志或备注。",
+    )
 
 
 class SQLDraft(BaseModel):
@@ -55,8 +58,101 @@ class SQLDraft(BaseModel):
     sql: str
 
 
+def _normalize_sql_expr(expr: str) -> str:
+    """将模型受中文问句影响误写的全角单引号规范为英文单引号，并校验可被 sqlglot 解析。"""
+    text = (expr or "").strip()
+    if not text:
+        return ""
+    fixed = text.replace("‘", "'").replace("’", "'")
+    try:
+        parse_one(fixed, read="mysql")
+        return fixed
+    except Exception:
+        # 处理单引号奇数次且以 % 结尾的典型 LIKE 漏右引号失误
+        if fixed.count("'") % 2 == 1 and fixed.endswith("%"):
+            fixed = fixed + "'"
+        parse_one(fixed, read="mysql")
+        return fixed
+
+
 def validate_contract(question: str, contract: QueryContract, schema: dict):
-    """药品库存明确口径独立核对原文，不能把模型误读的阈值固定下来。"""
+    """核对口径表达式语法与药品库存原文约束，避免损坏或误读的口径被固定下来。"""
+    if contract.where:
+        contract.where = _normalize_sql_expr(contract.where)
+    if contract.having:
+        contract.having = _normalize_sql_expr(contract.having)
+    for join in contract.joins:
+        if join.condition:
+            join.condition = _normalize_sql_expr(join.condition)
+    contract.columns = [_normalize_sql_expr(c) for c in contract.columns if (c or "").strip()]
+    contract.group_by = [_normalize_sql_expr(g) for g in contract.group_by if (g or "").strip()]
+    for order_item in contract.order_by:
+        order_item.expression = _normalize_sql_expr(order_item.expression)
+    schema_lower = {k.lower(): k for k in schema}
+    dedup_tables: list[str] = []
+    for tbl in contract.tables:
+        t_clean = (tbl or "").strip().strip("`").lower()
+        if not t_clean:
+            continue
+        if "." in t_clean:
+            parts = [p.strip().strip("`") for p in t_clean.split(".") if p.strip()]
+            if len(parts) == 2 and parts[0] == parts[1] and parts[0] in schema_lower:
+                t_clean = parts[0]
+        if t_clean not in schema_lower:
+            raise ValueError(f"查询口径包含不存在的表：{tbl}")
+        canonical_tbl = schema_lower[t_clean]
+        if canonical_tbl not in dedup_tables:
+            dedup_tables.append(canonical_tbl)
+    contract.tables = dedup_tables
+    if not contract.tables or not contract.columns:
+        raise ValueError("查询口径必须包含至少一张真实表和至少一个返回字段")
+    all_exprs = (
+        list(contract.columns)
+        + ([contract.where] if contract.where else [])
+        + ([contract.having] if contract.having else [])
+        + list(contract.group_by)
+        + [o.expression for o in contract.order_by]
+        + [j.condition for j in contract.joins if j.condition]
+    )
+    referenced_tables = set()
+    for expr_str in all_exprs:
+        for col in parse_one(expr_str, read="mysql").find_all(exp.Column):
+            if col.table:
+                t_ref = col.table.lower()
+                if t_ref not in schema_lower:
+                    raise ValueError(f"查询口径引用了不存在的表：{col.table}")
+                referenced_tables.add(schema_lower[t_ref])
+    missing_tables = referenced_tables - set(contract.tables)
+    if missing_tables:
+        raise ValueError(f"查询口径表达式引用了未声明在 tables 中的表：{sorted(missing_tables)}")
+    if len(contract.tables) == 1 and contract.joins:
+        raise ValueError("单表查询口径不得包含多余 joins")
+    if len(contract.tables) > 1 and len(contract.joins) < len(contract.tables) - 1:
+        raise ValueError(
+            "多表查询口径必须提供与表数量匹配的 joins 关联条件；未实际使用的表不得放入 tables"
+        )
+    if contract.group_by:
+        group_exprs = {
+            parse_one(g, read="mysql").sql(dialect="mysql", normalize=True).lower()
+            for g in contract.group_by
+        }
+        for col_str in contract.columns:
+            node = parse_one(col_str, read="mysql")
+            if isinstance(node, exp.Alias):
+                node = node.this
+            if any(isinstance(n, exp.AggFunc) for n in node.walk()):
+                continue
+            cols = list(node.find_all(exp.Column))
+            if not cols:
+                continue
+            norm_expr = node.sql(dialect="mysql", normalize=True).lower()
+            if norm_expr in group_exprs:
+                continue
+            if all(c.sql(dialect="mysql", normalize=True).lower() in group_exprs for c in cols):
+                continue
+            raise ValueError(
+                f"存在 GROUP BY 时，columns 中的非分组字段（{col_str}）必须使用聚合函数（如 SUM/COUNT/AVG）或加入 group_by，不得写裸列"
+            )
     if "quantity_on_hand" not in schema.get("inventory", {}):
         return
     match = re.search(r"库存(?:量)?\s*(大于等于|小于等于|不小于|不大于|至少|至多|大于|小于|超过|等于|>=|<=|>|<|=)\s*(-?\d+(?:\.\d+)?)", question)
@@ -128,7 +224,7 @@ def validate_query(sql: str, contract: QueryContract, schema: dict) -> str:
             parts = node.flatten() if isinstance(node, exp.And) else [node]
             return sorted(canonical(part) for part in parts)
 
-        if sorted(t.name for t in tree.find_all(exp.Table)) != sorted(contract.tables):
+        if sorted(t.name.lower() for t in tree.find_all(exp.Table)) != sorted(t.lower() for t in contract.tables):
             raise ValueError("查询表与原始口径不一致")
         projections = {canonical(n) for n in tree.expressions}
         if any(canonical(column) not in projections for column in contract.columns):
@@ -244,16 +340,31 @@ async def run_database_query(state):
         if scope.result is None:
             try:
                 schema = await asyncio.to_thread(get_database_schema)
-                contract = await _structured(QueryContract, [SystemMessage(content=
-                    "从原始需求提取不可变查询口径，不生成 SQL。表/列必须来自结构信息；表达式必须用真实表名.列名，不用别名。"
-                    "WHERE/HAVING 填完整 SQL 条件；joins 填 ON 条件及 inner/left/right 类型。用户未要求汇总时禁止 SUM/GROUP BY。"
-                    "要求批次号、仓库位置或过期日期表示批次明细。保留比较符、阈值和排序方向，加入排序字段便于核验。"
-                    "limit 仅在用户明确指定条数时填写，否则为 null。直接取数 response_mode=table；要求分析或报告时为 analysis。"
-                    "条件有歧义、涉及写操作或需要多个独立查询时，在 clarification 中说明并请求澄清。"
-                    f"\n结构：{json.dumps(schema, ensure_ascii=False)}"), HumanMessage(content=scope.question)])
-                scope.response_mode = contract.response_mode
-                if not contract.clarification:
-                    validate_contract(scope.question, contract, schema)
+                contract_messages = [
+                    SystemMessage(content=
+                        "从原始需求提取不可变查询口径，不生成 SQL。表/列必须来自结构信息；表达式必须用真实表名.列名，不用别名。"
+                        "WHERE/HAVING 填完整合法 MySQL 条件（字符串值必须使用英文单引号 '，严禁使用中文引号或漏写闭合引号）；joins 填 ON 条件及 inner/left/right 类型。用户未要求汇总时禁止 SUM/GROUP BY；存在 group_by 时，columns 中除分组字段外的指标列必须写成完整聚合表达式（如 SUM(表.列)、COUNT(表.列)），严禁写裸列。"
+                        "要求批次号、仓库位置或过期日期表示批次明细。保留比较符、阈值和排序方向，加入排序字段便于核验。"
+                        "limit 仅在用户明确指定条数时填写，否则为 null。直接取数 response_mode=table；要求分析或报告时为 analysis。"
+                        "条件有歧义、缺失业务字段、涉及写操作或需要多个独立查询时，在 clarification 中说明并请求澄清；正常可执行查询时 clarification 必须为空字符串。"
+                        f"\n结构：{json.dumps(schema, ensure_ascii=False)}"),
+                    HumanMessage(content=scope.question),
+                ]
+                for attempt in range(2):
+                    contract = await _structured(QueryContract, contract_messages)
+                    scope.response_mode = contract.response_mode
+                    if contract.clarification:
+                        break
+                    try:
+                        validate_contract(scope.question, contract, schema)
+                        break
+                    except Exception as exc:
+                        if attempt == 1:
+                            raise
+                        contract_messages.extend([
+                            AIMessage(content=contract.model_dump_json()),
+                            HumanMessage(content=f"查询口径表达式校验失败：{exc}。请修正口径并确保所有 SQL 条件表达式语法合法、引号成对闭合；若可修正为合法查询，clarification 必须严格保持为空字符串 \"\"，严禁在 clarification 中写修改说明。"),
+                        ])
                 monitor._emit("database_contract", "已固定数据库查询口径", {"question": scope.question, "contract": contract.model_dump()})
                 if contract.clarification:
                     scope.status = "refused"
