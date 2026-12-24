@@ -785,14 +785,27 @@ async def get_knowledge_base_detail(kb_name: str, http_request: Request):
     config = query_knowledge_config(safe_kb, identity)
 
     def read_detail():
-        from app.rag.pipeline import get_pipeline
-        pipeline = get_pipeline(kb=safe_kb, config=config, create=False)
-        docs = pipeline.list_documents(preview_chunks=3, preview_chars=260)
-        meta = pipeline.store.meta or {}
-        total_chunks = len(pipeline.store)
+        from app.rag.metadata import filter_fields_of
+        from app.rag.pipeline import list_store_documents
+        from app.rag.vectorstore import open_vectorstore
+        store = open_vectorstore(
+            config.vectorstore,
+            config.kb_dir(safe_kb),
+            create=False,
+            qdrant_url=config.qdrant_url,
+        )
+        docs = list_store_documents(store, preview_chunks=3, preview_chars=260)
+        meta = store.meta or {}
+        total_chunks = len(store)
         kb_version = int(meta.get("kb_version") or (1 if total_chunks > 0 else 0))
         revision_count = int(meta.get("revision_count") or 0)
         history = list(reversed(meta.get("version_history") or []))
+        cached_fields = meta.get("filter_fields")
+        fields = (
+            sorted({str(x) for x in cached_fields})
+            if isinstance(cached_fields, list) and cached_fields
+            else filter_fields_of(list(store.all_chunks()))
+        )
         return {
             "name": safe_kb,
             "chunk_count": total_chunks,
@@ -802,7 +815,7 @@ async def get_knowledge_base_detail(kb_name: str, http_request: Request):
             "updated_at": str(meta.get("updated_at") or ""),
             "embedding": str(meta.get("embedding_fingerprint") or ""),
             "backend": config.vectorstore,
-            "filter_fields": pipeline.filter_fields,
+            "filter_fields": fields,
             "version_history": history,
             "documents": docs,
         }
@@ -833,11 +846,17 @@ async def delete_knowledge_base_document(
     async with _kb_ingest_locks[str(config.kb_dir(safe_kb))]:
         def run_delete():
             from app.rag.locking import knowledge_lock
-            from app.rag.pipeline import clear_pipeline_cache, get_pipeline
+            from app.rag.pipeline import clear_pipeline_cache, delete_store_document_by_key
+            from app.rag.vectorstore import open_vectorstore
             with knowledge_lock(config.kb_dir(safe_kb)):
                 clear_pipeline_cache()
-                pipeline = get_pipeline(kb=safe_kb, config=config, create=False)
-                result = pipeline.delete_document_by_key(document_key)
+                store = open_vectorstore(
+                    config.vectorstore,
+                    config.kb_dir(safe_kb),
+                    create=False,
+                    qdrant_url=config.qdrant_url,
+                )
+                result = delete_store_document_by_key(store, safe_kb, document_key)
                 clear_pipeline_cache()
                 return result
 
