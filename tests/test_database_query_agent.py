@@ -372,3 +372,36 @@ def test_validate_contract_rejects_inconsistent_tables_and_joins():
     )
     with pytest.raises(ValueError, match='不存在的表'):
         validate_contract('查询系统用户表', cross_db, SCHEMA)
+
+
+def test_validate_contract_requires_clarification_on_ambiguous_ranking():
+    guessed = QueryContract(
+        tables=['drugs', 'inventory'],
+        columns=['drugs.generic_name', 'SUM(inventory.quantity_on_hand)'],
+        joins=[{'condition': 'drugs.drug_id = inventory.drug_id', 'kind': 'inner'}],
+        group_by=['drugs.generic_name'],
+        order_by=[QueryOrder(expression='SUM(inventory.quantity_on_hand)', direction='desc')],
+        limit=3,
+    )
+    with pytest.raises(ValueError, match='clarification'):
+        validate_contract('帮我查一下卖得最好的 3 种药。', guessed, SCHEMA)
+
+    # 明确指定排序指标后应正常放行，不误伤
+    validate_contract('按总库存量查一下卖得最好的 3 种药。', guessed, SCHEMA)
+
+
+def test_validate_contract_blocks_silent_downgrade_for_window_or_group_top_n():
+    downgraded = QueryContract(
+        tables=['drugs', 'inventory'],
+        columns=['drugs.generic_name', 'SUM(inventory.quantity_on_hand)'],
+        joins=[{'condition': 'drugs.drug_id = inventory.drug_id', 'kind': 'inner'}],
+        group_by=['drugs.generic_name'],
+    )
+    with pytest.raises(ValueError, match='窗口函数|分组内 Top-N'):
+        validate_contract(
+            '请用窗口函数按治疗领域分组对每种药品的总销售额排名，返回每个治疗领域排名前 2 的药品。',
+            downgraded,
+            SCHEMA,
+        )
+    # 普通全局 Top-N 应正常放行
+    validate_contract('统计每种药品的总库存量，按总库存量排名前 10。', downgraded, SCHEMA)

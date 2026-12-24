@@ -384,9 +384,17 @@ async def _run_agent(
                     final_result.answer = db_scope.answer
                     if not unsuccessful:
                         final_result.status = db_scope.status
-                # 单一业务数据库来源（无论明细表还是统计分析）不存在跨源冲突，清空模型自由填写的 claims，
-                # 避免表头/单位改写导致 evidence.assess() 误判 unverified 并覆写正文与表格。
-                if not other_assistants and {s.type for s in scope.evidence.values()} <= {"database"}:
+                # 单一业务数据库来源（无论明细表还是统计分析，含主模型回读本次导出的同名 CSV）不存在跨源冲突，
+                # 剔除与本次导出 CSV 同名的重复 upload 登记并清空模型自由填写的 claims，
+                # 避免 reconcile() 误判为多源并覆写正文与表格。
+                db_artifact_name = Path(db_scope.artifact).name if db_scope.artifact else ""
+                if db_artifact_name:
+                    with scope.lock:
+                        for sid, src in list(scope.evidence.items()):
+                            if src.type == "upload" and Path(src.uri).name == db_artifact_name:
+                                scope.evidence.pop(sid, None)
+                non_db_sources = [s for s in scope.evidence.values() if s.type != "database"]
+                if not other_assistants and not non_db_sources:
                     final_result.claims = []
                 if db_scope.artifact and not any(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.artifacts.append(ArtifactRef(path=db_scope.artifact, title="数据库查询原始结果"))

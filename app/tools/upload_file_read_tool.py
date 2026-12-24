@@ -51,6 +51,11 @@ def read_file_content(
     """
     content = _read_file_content(filename, instruction)
     if not content.startswith(('错误：','读取文件出错:','读取 Excel 失败:')):
+        from app.agent.sql_query import database_run
+        db_scope = database_run.get()
+        if db_scope and db_scope.artifact and Path(filename).name == Path(db_scope.artifact).name:
+            # 回读本次数据库查询自身导出的 CSV，不属于独立用户上传附件，不重复登记为 upload 来源
+            return content
         from app.agent.evidence import register_source
         source = register_source('upload',filename,filename,content,locator='提取文本')
         return f'[source_id: {source.source_id}]\n{content}'

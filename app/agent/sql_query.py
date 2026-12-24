@@ -106,6 +106,24 @@ def validate_contract(question: str, contract: QueryContract, schema: dict):
     contract.tables = dedup_tables
     if not contract.tables or not contract.columns:
         raise ValueError("查询口径必须包含至少一张真实表和至少一个返回字段")
+    ambiguous_ranking = re.search(r"(卖得最好|卖的最好|最畅销|最热门|表现最好|业绩最好|最好卖)", question)
+    explicit_metric = re.search(
+        r"(销售额|金额|收入|营收|销量|销售数量|数量|订单|笔数|次数|库存|单价|客单价|件数)",
+        question,
+    )
+    if ambiguous_ranking and not explicit_metric:
+        raise ValueError(
+            f"原始问题仅提及模糊口径“{ambiguous_ranking.group(1)}”，未明确排序指标（如总销售额、总销售数量或订单笔数），不得自行猜测，请填写 clarification 请求用户澄清"
+        )
+    unsupported_window = re.search(
+        r"(窗口函数|ROW_NUMBER|DENSE_RANK|\bRANK\s*\(|OVER\s*\(|每[个类种][^，,。；;]{1,10}(?:中|内|里)?(?:排名)?前\s*\d+|各[^，,。；;]{1,8}(?:中|内|里)?(?:排名)?前\s*\d+)",
+        question,
+        re.IGNORECASE,
+    )
+    if unsupported_window:
+        raise ValueError(
+            f"原始问题要求“{unsupported_window.group(1)}”，当前仅支持单层 SELECT/JOIN/GROUP BY，暂不支持窗口函数或分组内 Top-N，不得静默降级返回全量，请在 clarification 中说明限制"
+        )
     all_exprs = (
         list(contract.columns)
         + ([contract.where] if contract.where else [])
@@ -346,7 +364,7 @@ async def run_database_query(state):
                         "WHERE/HAVING 填完整合法 MySQL 条件（字符串值必须使用英文单引号 '，严禁使用中文引号或漏写闭合引号）；joins 填 ON 条件及 inner/left/right 类型。用户未要求汇总时禁止 SUM/GROUP BY；存在 group_by 时，columns 中除分组字段外的指标列必须写成完整聚合表达式（如 SUM(表.列)、COUNT(表.列)），严禁写裸列。"
                         "要求批次号、仓库位置或过期日期表示批次明细。保留比较符、阈值和排序方向，加入排序字段便于核验。"
                         "limit 仅在用户明确指定条数时填写，否则为 null。直接取数 response_mode=table；要求分析或报告时为 analysis。"
-                        "条件有歧义、缺失业务字段、涉及写操作或需要多个独立查询时，在 clarification 中说明并请求澄清；正常可执行查询时 clarification 必须为空字符串。"
+                        "当问题存在口径歧义（例如只说‘卖得最好/最畅销/表现最好’而未明确按销售数量、总销售额还是订单笔数等具体排序指标）、缺失业务字段、涉及写操作、要求窗口函数/CTE/子查询/分组内 Top-N（每组前 N 名）或需要多个独立查询时，不得自行猜测或静默降级返回全量，必须在 clarification 中说明原因并请求用户澄清或拆分需求；正常可执行且口径明确的查询时 clarification 必须为空字符串。"
                         f"\n结构：{json.dumps(schema, ensure_ascii=False)}"),
                     HumanMessage(content=scope.question),
                 ]
@@ -361,9 +379,15 @@ async def run_database_query(state):
                     except Exception as exc:
                         if attempt == 1:
                             raise
+                        err_text = str(exc)
+                        retry_hint = (
+                            f"口径核验提示：{err_text}。请直接将可选口径写入 clarification 字段向用户澄清，不要强行猜测排序指标。"
+                            if "clarification" in err_text or "澄清" in err_text
+                            else f"查询口径表达式校验失败：{err_text}。请修正口径并确保所有 SQL 条件表达式语法合法、引号成对闭合；若可修正为合法查询，clarification 必须严格保持为空字符串 \"\"，严禁在 clarification 中写修改说明。"
+                        )
                         contract_messages.extend([
                             AIMessage(content=contract.model_dump_json()),
-                            HumanMessage(content=f"查询口径表达式校验失败：{exc}。请修正口径并确保所有 SQL 条件表达式语法合法、引号成对闭合；若可修正为合法查询，clarification 必须严格保持为空字符串 \"\"，严禁在 clarification 中写修改说明。"),
+                            HumanMessage(content=retry_hint),
                         ])
                 monitor._emit("database_contract", "已固定数据库查询口径", {"question": scope.question, "contract": contract.model_dump()})
                 if contract.clarification:

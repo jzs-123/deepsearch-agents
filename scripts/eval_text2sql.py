@@ -664,13 +664,28 @@ async def run_e2e_mode(cases: list[dict], delay_s: float) -> dict:
                 }
             )
         else:
-            thread_id = f"eval_e2e_{cid}_{uuid.uuid4().hex[:8]}"
-            result = await run_deep_agent(
-                case["question"],
-                thread_id,
-                identity=identity,
-                preferred_assistants=["数据库查询助手"],
-            )
+            result = None
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                thread_id = f"eval_e2e_{cid}_{uuid.uuid4().hex[:8]}"
+                try:
+                    result = await run_deep_agent(
+                        case["question"],
+                        thread_id,
+                        identity=identity,
+                        preferred_assistants=["数据库查询助手"],
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    msg = f"{type(exc).__name__}: {exc}"
+                    if any(k in msg for k in ("Connection", "429", "Timeout", "RATE_LIMIT")) and attempt < 2:
+                        wait = 8 * (attempt + 1)
+                        print(f"[{cid}] 瞬时网络/限流异常 ({type(exc).__name__})，等待 {wait}s 后重试 ({attempt + 1}/3)...", flush=True)
+                        await asyncio.sleep(wait)
+                        continue
+                    raise
+            assert result is not None or last_exc is not None
             _, gold_rows, _, _ = _exec_mysql(case["gold_sql"])
             csv_paths = [Path(a.path) for a in result.artifacts if a.path.lower().endswith(".csv")]
             csv_rows = 0
