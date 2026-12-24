@@ -96,13 +96,26 @@ export interface TurnDerivedData {
   claims: NonNullable<AgentOutput["claims"]>;
   sources: AgentOutput["sources"];
   isCancelled: boolean;
+  isFailed: boolean;
 }
 
 export function deriveTurnData(turn: Pick<ChatTurn, "events">): TurnDerivedData {
   const isCancelled = turn.events.some((event) => event.event === "task_cancelled");
+  const lastStatusEvent = [...turn.events]
+    .reverse()
+    .find((event) => event.event === "task_status");
+  const lastStatus =
+    typeof lastStatusEvent?.data?.status === "string" ? lastStatusEvent.data.status : "";
   const output = [...turn.events]
     .reverse()
     .find((event) => event.event === "task_result")?.data.output as Partial<AgentOutput> | undefined;
+  const hasErrorEvent = turn.events.some((event) => event.event === "error");
+  const isFailed =
+    !isCancelled &&
+    (lastStatus === "failed" ||
+      lastStatus === "interrupted" ||
+      output?.status === "failed" ||
+      (!output && hasErrorEvent));
   const warnings = Array.isArray(output?.warnings)
     ? output.warnings.filter((value): value is string => typeof value === "string")
     : [];
@@ -123,7 +136,8 @@ export function deriveTurnData(turn: Pick<ChatTurn, "events">): TurnDerivedData 
     ragSourceCount,
     claims,
     sources,
-    isCancelled
+    isCancelled,
+    isFailed
   };
 }
 

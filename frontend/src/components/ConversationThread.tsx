@@ -77,7 +77,18 @@ function AssistantMessage({ isInspecting = false, onInspect, turn }: AssistantMe
   const derived = deriveTurnData(turn);
   const syncLabel = isRunning
     ? `生成中 · ${durationLabel}`
-    : `${derived.isCancelled ? "已取消" : "已完成"} · ${durationLabel}`;
+    : derived.isCancelled
+      ? `已取消 · ${durationLabel}`
+      : derived.isFailed
+        ? `已失败 · ${durationLabel}`
+        : `已完成 · ${durationLabel}`;
+  const statusBadgeVariant = isRunning
+    ? "accent"
+    : derived.isCancelled
+      ? "outline"
+      : derived.isFailed
+        ? "destructive"
+        : "secondary";
 
   const warningNodes: ReactNode[] = [];
   for (let index = 0; index < derived.warnings.length; index += 1) {
@@ -102,7 +113,7 @@ function AssistantMessage({ isInspecting = false, onInspect, turn }: AssistantMe
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-foreground">DeepSearch Agents</span>
-            <Badge variant={isRunning ? "accent" : derived.isCancelled ? "outline" : "secondary"}>
+            <Badge variant={statusBadgeVariant}>
               {syncLabel}
             </Badge>
           </div>

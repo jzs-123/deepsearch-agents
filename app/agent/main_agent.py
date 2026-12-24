@@ -382,15 +382,38 @@ async def _run_agent(
                 # 直接取数由程序呈现完整原始数据，防止主模型再漏行、改数或声称字段不存在。
                 if not other_assistants and db_scope.response_mode == "table" and all(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.answer = db_scope.answer
+                    # 单源数据库表格已由程序直出，清空模型自由臆测的 claims，避免表头与行分离导致被误判 unverified 覆写表格。
+                    final_result.claims = []
                     if not unsuccessful:
                         final_result.status = db_scope.status
                 if db_scope.artifact and not any(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.artifacts.append(ArtifactRef(path=db_scope.artifact, title="数据库查询原始结果"))
+            rag_source_names: set[str] = set()
+            for source in scope.evidence.values():
+                if source.type == "rag":
+                    for candidate in (source.uri, Path(source.uri).name, source.title, source.document_key):
+                        cleaned = (candidate or "").strip()
+                        if cleaned:
+                            rag_source_names.add(cleaned)
+            validated_artifacts: list[ArtifactRef] = []
             for artifact in final_result.artifacts:
-                path = Path(resolve_path(artifact.path, session_dir_str))
+                raw_path = (artifact.path or "").strip()
+                is_rag_source = raw_path in rag_source_names or Path(raw_path).name in rag_source_names
+                try:
+                    path = Path(resolve_path(raw_path, session_dir_str))
+                except ValueError:
+                    if is_rag_source:
+                        logger.warning("模型误将知识库源文档 %s 填入 artifacts，已自动移除并保留在 sources 中", raw_path)
+                        continue
+                    raise StructuredResultError("Agent 引用的生成文件路径非法")
                 if not path.is_file():
+                    if is_rag_source:
+                        logger.warning("模型误将知识库源文档 %s 填入 artifacts，已自动移除并保留在 sources 中", raw_path)
+                        continue
                     raise StructuredResultError("Agent 引用的生成文件不存在")
                 artifact.path = str(path)
+                validated_artifacts.append(artifact)
+            final_result.artifacts = validated_artifacts
             from app.agent.evidence import reconcile
             if scope.remaining() > 0:
                 try:

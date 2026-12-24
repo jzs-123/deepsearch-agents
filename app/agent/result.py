@@ -61,13 +61,16 @@ class ArtifactRef(BaseModel):
 
 
 class AgentResult(BaseModel):
-    """通过此工具提交最终答案；sources/artifacts 只列实际使用或生成的对象。"""
+    """通过此工具提交最终答案；sources 放引用来源，artifacts 仅放当前会话新生成的交付文件（禁止填知识库源文档）。"""
     model_config = ConfigDict(extra="forbid", strict=True)
     schema_version: Literal["2.0", "3.0"] = "3.0"
     status: Literal["success", "partial", "refused", "failed"]
     answer: str = Field(min_length=1)
     sources: list[SourceRef] = Field(default_factory=list)
-    artifacts: list[ArtifactRef] = Field(default_factory=list)
+    artifacts: list[ArtifactRef] = Field(
+        default_factory=list,
+        description="仅填写当前会话工作目录中实际新生成的交付文件（CSV/Markdown/PDF）；严禁填入知识库原始参考文档名或网页地址。",
+    )
     warnings: list[str] = Field(default_factory=list)
     claims: list[FactClaim] = Field(default_factory=list)
 
