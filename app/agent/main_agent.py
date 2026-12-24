@@ -382,10 +382,12 @@ async def _run_agent(
                 # 直接取数由程序呈现完整原始数据，防止主模型再漏行、改数或声称字段不存在。
                 if not other_assistants and db_scope.response_mode == "table" and all(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.answer = db_scope.answer
-                    # 单源数据库表格已由程序直出，清空模型自由臆测的 claims，避免表头与行分离导致被误判 unverified 覆写表格。
-                    final_result.claims = []
                     if not unsuccessful:
                         final_result.status = db_scope.status
+                # 单一业务数据库来源（无论明细表还是统计分析）不存在跨源冲突，清空模型自由填写的 claims，
+                # 避免表头/单位改写导致 evidence.assess() 误判 unverified 并覆写正文与表格。
+                if not other_assistants and {s.type for s in scope.evidence.values()} <= {"database"}:
+                    final_result.claims = []
                 if db_scope.artifact and not any(Path(artifact.path).name == db_scope.artifact for artifact in final_result.artifacts):
                     final_result.artifacts.append(ArtifactRef(path=db_scope.artifact, title="数据库查询原始结果"))
             rag_source_names: set[str] = set()

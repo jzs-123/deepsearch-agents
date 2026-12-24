@@ -135,3 +135,60 @@ def test_direct_sql_table_not_overwritten_by_unverified_model_claims(monkeypatch
     assert not result.warnings
     assert len(result.artifacts) == 1
     assert any(s.type == "database" for s in result.sources)
+
+
+def test_single_source_sql_analysis_mode_not_overwritten_by_unverified_claims(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "project_root_path", tmp_path)
+    (tmp_path / "skills").mkdir(exist_ok=True)
+
+    @asynccontextmanager
+    async def fake_saver():
+        yield InMemorySaver()
+
+    monkeypatch.setattr(main_module, "checkpoint_saver", fake_saver)
+
+    class FakeAgent:
+        async def astream(self, payload, config):
+            db_scope = database_run.get()
+            assert db_scope is not None
+            csv_name = "database-agg5678.csv"
+            session_dirs = list((tmp_path / "output").glob("session_*"))
+            assert session_dirs
+            (session_dirs[0] / csv_name).write_text("therapeutic_area,_col_1,_col_2\n中成药/感冒,1200000.00,60000\n", encoding="utf-8")
+            db_scope.result = '{"status": "success"}'
+            db_scope.response_mode = "analysis"
+            db_scope.status = "success"
+            db_scope.artifact = csv_name
+            db_scope.answer = "查询返回 1 条记录。"
+            src = register_source("database", csv_name, "数据库查询原始结果", "| therapeutic_area | _col_1 | _col_2 |\n| 中成药/感冒 | 1200000.00 | 60000 |")
+            yield {
+                "model": {
+                    "structured_response": AgentResult(
+                        status="success",
+                        answer="中成药/感冒治疗领域销售额最高，为 1,200,000.00 元，销量 60,000 件。",
+                        sources=[src],
+                        artifacts=[ArtifactRef(path=csv_name, title="数据库查询原始结果")],
+                        claims=[
+                            FactClaim(
+                                claim_id="c1",
+                                subject="中成药/感冒",
+                                attribute="销售总额(_col_1)",
+                                value="1200000.00",
+                                unit="元",
+                                quote="| 中成药/感冒 | 1200000.00 | 60000 |",
+                                evidence_ids=[src.source_id],
+                            )
+                        ],
+                    ).model_dump()
+                }
+            }
+
+    monkeypatch.setattr(main_module, "main_agent", FakeAgent())
+    identity = Identity(user_id="reg_u4", tenant_id="reg_t4", authenticated=True)
+    result = asyncio.run(main_module.run_deep_agent("统计治疗领域销售额排名前5", f"reg_sql_ana_{uuid.uuid4().hex}", identity))
+    assert result.status == "success"
+    assert "1,200,000.00" in result.answer
+    assert "跨来源核验结果" not in result.answer
+    assert not result.warnings
+    assert len(result.artifacts) == 1
+    assert any(s.type == "database" for s in result.sources)
