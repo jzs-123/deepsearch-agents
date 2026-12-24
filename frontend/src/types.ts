@@ -90,6 +90,9 @@ export interface UploadResponse {
 export interface KnowledgeBaseSummary {
   name: string;
   chunk_count: number;
+  doc_count: number;
+  kb_version: number;
+  revision_count: number;
   embedding: string;
   updated_at: string;
   data_version: number;
@@ -103,6 +106,62 @@ export interface KnowledgeBaseListResponse {
   knowledge_bases: KnowledgeBaseSummary[];
 }
 
+export interface KnowledgeBaseChunkPreview {
+  chunk_index: number;
+  heading: string;
+  text: string;
+}
+
+export interface KnowledgeBaseDocument {
+  document_key: string;
+  display_name: string;
+  source: string;
+  doc_id: string;
+  revision_id: string;
+  effective_from: string;
+  updated_at: string;
+  chunk_count: number;
+  total_chars: number;
+  summary: string;
+  previews: KnowledgeBaseChunkPreview[];
+  metadata: Record<string, unknown>;
+}
+
+export interface KnowledgeBaseVersionEntry {
+  version: number;
+  revision_count: number;
+  action: "create" | "ingest" | "update" | "delete" | string;
+  timestamp: string;
+  files: string[];
+  chunks_added: number;
+  chunks_replaced: number;
+  chunks_deleted: number;
+  doc_count: number;
+  total_chunks: number;
+}
+
+export interface KnowledgeBaseDetailResponse {
+  name: string;
+  chunk_count: number;
+  doc_count: number;
+  kb_version: number;
+  revision_count: number;
+  updated_at: string;
+  embedding: string;
+  backend: string;
+  filter_fields: string[];
+  version_history: KnowledgeBaseVersionEntry[];
+  documents: KnowledgeBaseDocument[];
+}
+
+export interface DocumentManifestItem {
+  filename: string;
+  document_key?: string;
+  display_name?: string;
+  revision_id?: string;
+  effective_from?: string;
+}
+
 export interface IngestReport {
   kb: string;
   files_total: number;
@@ -111,6 +170,9 @@ export interface IngestReport {
   chunks_added: number;
   chunks_replaced: number;
   total_chunks: number;
+  doc_count: number;
+  kb_version: number;
+  revision_count: number;
   elapsed: number;
   warnings: string[];
 }
@@ -118,6 +180,20 @@ export interface IngestReport {
 export interface KnowledgeBaseIngestResponse {
   status: "indexed" | string;
   report: IngestReport;
+}
+
+export interface KnowledgeBaseDeleteDocResponse {
+  status: "deleted" | string;
+  result: {
+    kb: string;
+    document_key: string;
+    display_name: string;
+    chunks_deleted: number;
+    total_chunks: number;
+    doc_count: number;
+    kb_version: number;
+    revision_count: number;
+  };
 }
 
 export interface OutputFile {

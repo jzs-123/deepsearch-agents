@@ -12,6 +12,7 @@ FastAPI 接口层与项目闭环入口(企业级重构版)
 """
 
 import asyncio
+import json
 import shutil
 import time
 from math import ceil
@@ -27,6 +28,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     WebSocket,
@@ -770,6 +772,85 @@ async def get_knowledge_bases(http_request: Request):
     }
 
 
+@app.get("/api/knowledge-bases/{kb_name}/detail")
+async def get_knowledge_base_detail(kb_name: str, http_request: Request):
+    """返回单个知识库的版本信息、变更记录、文档清单及首段内容预览。"""
+    identity = _resolve_identity(http_request.headers)
+    try:
+        safe_kb = normalize_kb_name(kb_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    from app.security.knowledge_bases import query_knowledge_config
+    config = query_knowledge_config(safe_kb, identity)
+
+    def read_detail():
+        from app.rag.pipeline import get_pipeline
+        pipeline = get_pipeline(kb=safe_kb, config=config, create=False)
+        docs = pipeline.list_documents(preview_chunks=3, preview_chars=260)
+        meta = pipeline.store.meta or {}
+        total_chunks = len(pipeline.store)
+        kb_version = int(meta.get("kb_version") or (1 if total_chunks > 0 else 0))
+        revision_count = int(meta.get("revision_count") or 0)
+        history = list(reversed(meta.get("version_history") or []))
+        return {
+            "name": safe_kb,
+            "chunk_count": total_chunks,
+            "doc_count": len(docs),
+            "kb_version": kb_version,
+            "revision_count": revision_count,
+            "updated_at": str(meta.get("updated_at") or ""),
+            "embedding": str(meta.get("embedding_fingerprint") or ""),
+            "backend": config.vectorstore,
+            "filter_fields": pipeline.filter_fields,
+            "version_history": history,
+            "documents": docs,
+        }
+
+    try:
+        return await asyncio.to_thread(read_detail)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"知识库 {safe_kb} 不存在") from exc
+    except Exception as exc:
+        logger.exception("读取知识库详情失败 kb=%s", safe_kb)
+        raise HTTPException(status_code=500, detail=f"读取知识库详情失败：{exc}") from exc
+
+
+@app.delete("/api/knowledge-bases/{kb_name}/documents")
+async def delete_knowledge_base_document(
+    kb_name: str,
+    http_request: Request,
+    document_key: str = Query(..., min_length=1),
+):
+    """删除知识库中指定的逻辑文档（同步清理旧向量与 BM25 并升级版本号）。"""
+    identity = _resolve_identity(http_request.headers)
+    config = knowledge_config(identity)
+    try:
+        safe_kb = normalize_kb_name(kb_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async with _kb_ingest_locks[str(config.kb_dir(safe_kb))]:
+        def run_delete():
+            from app.rag.locking import knowledge_lock
+            from app.rag.pipeline import clear_pipeline_cache, get_pipeline
+            with knowledge_lock(config.kb_dir(safe_kb)):
+                clear_pipeline_cache()
+                pipeline = get_pipeline(kb=safe_kb, config=config, create=False)
+                result = pipeline.delete_document_by_key(document_key)
+                clear_pipeline_cache()
+                return result
+
+        try:
+            result = await asyncio.to_thread(run_delete)
+            return {"status": "deleted", "result": result}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("删除知识库文档失败 kb=%s key=%s", safe_kb, document_key)
+            raise HTTPException(status_code=500, detail=f"删除文档失败：{exc}") from exc
+
+
 @app.post("/api/knowledge-bases/ingest")
 async def ingest_knowledge_base(
     http_request: Request,
@@ -778,20 +859,38 @@ async def ingest_knowledge_base(
     document_key: str = Form(""),
     revision_id: str = Form(""),
     effective_from: str = Form(""),
+    document_manifest: str = Form(""),
 ):
-    """上传文档并直接入库；同一 document_key 的新版本会替换旧版本。"""
+    """上传文档并直接入库；支持多文件逐文件自定义文档名称/逻辑标识，同 document_key 自动替换旧版本。"""
     identity = _resolve_identity(http_request.headers)
     config = knowledge_config(identity)
+    file_metadata: dict[str, dict[str, str]] = {}
     try:
         safe_kb = normalize_kb_name(kb_name)
         if not files:
             raise ValueError("请至少选择一个文件")
         if len(files) > 1 and any((document_key, revision_id, effective_from)):
-            raise ValueError("文档身份和版本字段只适用于单文件上传")
+            raise ValueError("单文件版本字段仅适用于单文件上传，多文件请使用 document_manifest")
         safe_names = [safe_upload_name(file.filename or "") for file in files]
         if len(set(safe_names)) != len(safe_names):
             raise ValueError("一次上传中不能包含同名文件")
-    except ValueError as exc:
+        if document_manifest.strip():
+            raw_manifest = json.loads(document_manifest)
+            if not isinstance(raw_manifest, list):
+                raise ValueError("document_manifest 必须是 JSON 数组")
+            for idx, entry in enumerate(raw_manifest):
+                if not isinstance(entry, dict):
+                    continue
+                target_name = str(entry.get("filename") or "").strip()
+                if not target_name and idx < len(safe_names):
+                    target_name = safe_names[idx]
+                if target_name in safe_names:
+                    file_metadata[target_name] = {
+                        k: str(entry.get(k) or "").strip()
+                        for k in ("document_key", "display_name", "revision_id", "effective_from")
+                        if str(entry.get(k) or "").strip()
+                    }
+    except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     batch_dir = kb_upload_dir / f"{safe_kb}_{uuid.uuid4().hex}"
@@ -820,6 +919,7 @@ async def ingest_knowledge_base(
                         document_key=document_key.strip() or None,
                         revision_id=revision_id.strip() or None,
                         effective_from=effective_from.strip() or None,
+                        file_metadata=file_metadata or None,
                     )
                     clear_pipeline_cache()
                     return report.to_dict()

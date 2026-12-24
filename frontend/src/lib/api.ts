@@ -2,8 +2,11 @@ import { API_BASE_URL } from "./config";
 import type {
   CancelTaskResponse,
   FileListResponse,
+  KnowledgeBaseDeleteDocResponse,
+  KnowledgeBaseDetailResponse,
   KnowledgeBaseIngestResponse,
   KnowledgeBaseListResponse,
+  DocumentManifestItem,
   SessionDetail,
   SessionListResponse,
   TaskResponse,
@@ -116,12 +119,30 @@ export async function listKnowledgeBases(): Promise<KnowledgeBaseListResponse> {
   return requestJson<KnowledgeBaseListResponse>(apiUrl("/api/knowledge-bases"));
 }
 
+export async function getKnowledgeBaseDetail(kbName: string): Promise<KnowledgeBaseDetailResponse> {
+  return requestJson<KnowledgeBaseDetailResponse>(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(kbName)}/detail`)
+  );
+}
+
+export async function deleteKnowledgeBaseDocument(
+  kbName: string,
+  documentKey: string
+): Promise<KnowledgeBaseDeleteDocResponse> {
+  const url = new URL(apiUrl(`/api/knowledge-bases/${encodeURIComponent(kbName)}/documents`));
+  url.searchParams.set("document_key", documentKey);
+  return requestJson<KnowledgeBaseDeleteDocResponse>(url, {
+    method: "DELETE"
+  });
+}
+
 export async function ingestKnowledgeBase(input: {
   kbName: string;
   files: File[];
   documentKey?: string;
   revisionId?: string;
   effectiveFrom?: string;
+  documentManifest?: DocumentManifestItem[];
 }): Promise<KnowledgeBaseIngestResponse> {
   const formData = new FormData();
   formData.append("kb_name", input.kbName);
@@ -129,6 +150,12 @@ export async function ingestKnowledgeBase(input: {
   formData.append("document_key", input.documentKey || "");
   formData.append("revision_id", input.revisionId || "");
   formData.append("effective_from", input.effectiveFrom || "");
+  formData.append(
+    "document_manifest",
+    input.documentManifest && input.documentManifest.length > 0
+      ? JSON.stringify(input.documentManifest)
+      : ""
+  );
   return requestJson<KnowledgeBaseIngestResponse>(apiUrl("/api/knowledge-bases/ingest"), {
     method: "POST",
     body: formData,

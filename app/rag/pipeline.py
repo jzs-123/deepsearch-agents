@@ -95,6 +95,9 @@ class IngestReport:
     chunks_added: int = 0
     chunks_replaced: int = 0
     total_chunks: int = 0
+    doc_count: int = 0
+    kb_version: int = 0
+    revision_count: int = 0
     elapsed: float = 0.0
     details: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -110,6 +113,9 @@ class IngestReport:
             "chunks_added": self.chunks_added,
             "chunks_replaced": self.chunks_replaced,
             "total_chunks": self.total_chunks,
+            "doc_count": self.doc_count,
+            "kb_version": self.kb_version,
+            "revision_count": self.revision_count,
             "elapsed": round(self.elapsed, 3),
             "embedding_cache": self.embedding_cache,
             "details": self.details,
@@ -217,12 +223,13 @@ class RagPipeline:
         document_key: str | None = None,
         revision_id: str | None = None,
         effective_from: str | None = None,
+        file_metadata: dict[str, dict[str, str]] | None = None,
     ) -> IngestReport:
         """把一个文件或目录入库。
 
-        文档身份优先取显式 ``document_key``，其次取 frontmatter 中的同名字段，
-        最后自动使用相对路径。同一身份的新内容会整篇替换旧版本，避免检索到过期信息。
-        显式版本参数只适用于单文件；目录中的不同文档可分别在 frontmatter 声明。
+        文档身份优先取显式 ``document_key``（或 ``file_metadata[filename]["document_key"]``），
+        其次取 frontmatter 中的同名字段，最后自动使用相对路径。同一身份的新内容会整篇替换旧版本，
+        避免检索到过期信息。
         """
         started = time.time()
         root = Path(path)
@@ -241,6 +248,7 @@ class RagPipeline:
         if root.is_dir() and explicit_metadata:
             raise ValueError("document_key/revision_id/effective_from 只适用于单文件入库")
 
+        had_existing_chunks = len(self.store) > 0
         base_dir = root if root.is_dir() else root.parent
         files = iter_supported_files(root)
         report = IngestReport(kb=self.kb, files_total=len(files))
@@ -251,6 +259,7 @@ class RagPipeline:
         pending_texts: list[str] = []
         pending_replacements: list[tuple[dict, set[str]]] = []
         pending_document_keys: set[str] = set()
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
 
         for file_path in files:
             try:
@@ -265,13 +274,21 @@ class RagPipeline:
                 report.warnings.append(f"跳过 {file_path.name}:未解析出文本")
                 continue
 
+            per_file_extra = dict(explicit_metadata)
+            if file_metadata:
+                raw_meta = file_metadata.get(file_path.name) or file_metadata.get(doc.source_path) or {}
+                for k in ("document_key", "display_name", "revision_id", "effective_from"):
+                    val = str(raw_meta.get(k) or "").strip()
+                    if val:
+                        per_file_extra[k] = val
+
             # 元数据:文件级(名称/路径/后缀/修改时间/大小)+ 内容级(Markdown YAML frontmatter)。
             # frontmatter 会从正文里剥掉——它是元数据,不是正文,留在正文里既污染检索也会挤占 chunk。
             meta_result = extract_metadata(
                 file_path,
                 doc.text,
                 base_dir=base_dir,
-                extra=explicit_metadata,
+                extra=per_file_extra,
             )
             for warning in meta_result.warnings:
                 report.warnings.append(f"{file_path.name}:{warning}")
@@ -289,11 +306,16 @@ class RagPipeline:
             current_revision = str(
                 meta_result.fields.get("revision_id") or content_hash[:12]
             ).strip()
+            display_name = str(
+                meta_result.fields.get("display_name") or doc.title or file_path.name
+            ).strip()
             meta_result.fields.update(
                 {
                     "document_key": logical_key,
+                    "display_name": display_name,
                     "revision_id": current_revision,
                     "content_hash": content_hash,
+                    "ingested_at": now_str,
                 }
             )
 
@@ -330,6 +352,7 @@ class RagPipeline:
             report.files_indexed += 1
             detail = {
                 "file": doc.source_path,
+                "display_name": display_name,
                 "chars": doc.char_count,
                 "chunks": len(chunks),
                 "replaced": 0,
@@ -373,8 +396,19 @@ class RagPipeline:
                     "embedding_provider": self.config.embedding_provider,
                     "kb": self.kb,
                     # 可过滤字段清单:自动去重,供 list/stats 与 Agent 工具展示
-                    "filter_fields": self.filter_fields,
+                    "filter_fields": filter_fields_of(list(self.store.all_chunks())),
                 }
+            )
+            action = "create" if not had_existing_chunks and not self.store.meta.get("kb_version") else (
+                "update" if report.chunks_replaced > 0 else "ingest"
+            )
+            self._record_kb_revision(
+                action=action,
+                had_existing=had_existing_chunks,
+                files=[str(d.get("display_name") or d.get("file") or "") for d in report.details],
+                chunks_added=report.chunks_added,
+                chunks_replaced=report.chunks_replaced,
+                chunks_deleted=0,
             )
             self.store.save()
             # 数据变了 → 查询/生成缓存整体失效(版本号已随 add/delete 递增)
@@ -383,10 +417,15 @@ class RagPipeline:
             self._bm25 = None
 
         report.total_chunks = len(self.store)
+        report.doc_count = int(self.store.meta.get("doc_count") or len(self.list_documents(preview_chunks=0)))
+        report.kb_version = int(self.store.meta.get("kb_version") or (1 if report.total_chunks > 0 else 0))
+        report.revision_count = int(self.store.meta.get("revision_count") or 0)
         report.elapsed = time.time() - started
         logger.info(
-            "入库完成 kb=%s files=%d/%d chunks_added=%d total=%d 用时=%.2fs",
+            "入库完成 kb=%s v%d(mod=%d) files=%d/%d chunks_added=%d total=%d 用时=%.2fs",
             self.kb,
+            report.kb_version,
+            report.revision_count,
             report.files_indexed,
             report.files_total,
             report.chunks_added,
@@ -394,6 +433,169 @@ class RagPipeline:
             report.elapsed,
         )
         return report
+
+    def _record_kb_revision(
+        self,
+        *,
+        action: str,
+        had_existing: bool,
+        files: list[str],
+        chunks_added: int,
+        chunks_replaced: int,
+        chunks_deleted: int,
+    ) -> None:
+        """更新知识库语义版本号、累计修改次数与变更历史（写入 meta.json）。"""
+        prev_version = int(self.store.meta.get("kb_version") or 0)
+        prev_revisions = int(self.store.meta.get("revision_count") or 0)
+        if prev_version <= 0:
+            if had_existing:
+                # 历史旧库首次纳入版本管理：原有视为 v1，本次变更升为 v2
+                kb_version = 2
+                revision_count = 1
+            else:
+                kb_version = 1
+                revision_count = 0
+        else:
+            kb_version = prev_version + 1
+            revision_count = prev_revisions + 1
+
+        docs = self.list_documents(preview_chunks=0)
+        history = list(self.store.meta.get("version_history") or [])
+        history.append(
+            {
+                "version": kb_version,
+                "revision_count": revision_count,
+                "action": action,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "files": [f for f in files if f][:20],
+                "chunks_added": int(chunks_added),
+                "chunks_replaced": int(chunks_replaced),
+                "chunks_deleted": int(chunks_deleted),
+                "doc_count": len(docs),
+                "total_chunks": len(self.store),
+            }
+        )
+        self.store.meta["kb_version"] = kb_version
+        self.store.meta["revision_count"] = revision_count
+        self.store.meta["doc_count"] = len(docs)
+        self.store.meta["version_history"] = history[-30:]
+
+    def list_documents(self, preview_chunks: int = 3, preview_chars: int = 240) -> list[dict]:
+        """按逻辑文档聚合返回知识库内全部文件清单与片段摘要，供前端可视化审阅。"""
+        grouped: dict[str, list[Chunk]] = {}
+        for chunk in self.store.all_chunks():
+            md = chunk.metadata or {}
+            raw_key = str(md.get("document_key") or chunk.source_path or chunk.source or "").strip()
+            if not raw_key:
+                continue
+            key = _normalize_document_key(raw_key)
+            grouped.setdefault(key, []).append(chunk)
+
+        fallback_time = str(self.store.meta.get("updated_at") or "")
+        docs: list[dict] = []
+        system_fields = {
+            "file",
+            "path",
+            "suffix",
+            "size",
+            "mtime",
+            "document_key",
+            "display_name",
+            "revision_id",
+            "content_hash",
+            "ingested_at",
+            "effective_from",
+            "effective_until",
+        }
+        for key, items in grouped.items():
+            items_sorted = sorted(items, key=lambda c: c.chunk_index)
+            first = items_sorted[0]
+            md = first.metadata or {}
+            display_name = str(md.get("display_name") or first.source or key).strip()
+            updated_at = str(md.get("ingested_at") or md.get("mtime") or fallback_time)
+            total_chars = sum(len(c.text or "") for c in items_sorted)
+            first_text = (first.text or "").strip().replace("\r", " ").replace("\n", " ")
+            summary = first_text[:160] + ("…" if len(first_text) > 160 else "")
+            previews: list[dict] = []
+            if preview_chunks > 0:
+                for ch in items_sorted[:preview_chunks]:
+                    raw_text = (ch.text or "").strip()
+                    previews.append(
+                        {
+                            "chunk_index": ch.chunk_index,
+                            "heading": ch.heading or "",
+                            "text": raw_text[:preview_chars] + ("…" if len(raw_text) > preview_chars else ""),
+                        }
+                    )
+            custom_meta = {
+                str(k): v
+                for k, v in md.items()
+                if k not in system_fields and v not in (None, "", [])
+            }
+            docs.append(
+                {
+                    "document_key": key,
+                    "display_name": display_name,
+                    "source": first.source or key,
+                    "doc_id": first.doc_id or "",
+                    "revision_id": str(md.get("revision_id") or ""),
+                    "effective_from": str(md.get("effective_from") or ""),
+                    "updated_at": updated_at,
+                    "chunk_count": len(items_sorted),
+                    "total_chars": total_chars,
+                    "summary": summary,
+                    "previews": previews,
+                    "metadata": custom_meta,
+                }
+            )
+        docs.sort(key=lambda item: (item["updated_at"], item["display_name"]), reverse=True)
+        return docs
+
+    def delete_document_by_key(self, document_key: str) -> dict:
+        """按逻辑文档标识彻底删除旧版本文档（同步清理向量与 BM25 并升级知识库版本号）。"""
+        logical_key = _normalize_document_key(document_key)
+        target_ids: set[str] = {_document_id(logical_key)}
+        display_name = logical_key
+        for ch in self.store.all_chunks():
+            md = ch.metadata or {}
+            old_key = md.get("document_key")
+            matches = (
+                _normalize_document_key(old_key) == logical_key
+                if old_key
+                else _normalize_document_key(ch.source_path or ch.source) == logical_key
+            )
+            if matches:
+                if ch.doc_id:
+                    target_ids.add(ch.doc_id)
+                display_name = str(md.get("display_name") or ch.source or logical_key)
+
+        had_existing = len(self.store) > 0
+        deleted = sum(self.store.delete_document(doc_id) for doc_id in target_ids)
+        if deleted == 0:
+            raise FileNotFoundError(f"知识库 {self.kb} 中未找到文档：{document_key}")
+
+        self.store.meta["filter_fields"] = filter_fields_of(list(self.store.all_chunks()))
+        self._record_kb_revision(
+            action="delete",
+            had_existing=had_existing,
+            files=[display_name],
+            chunks_added=0,
+            chunks_replaced=0,
+            chunks_deleted=deleted,
+        )
+        self.store.save()
+        self.cache.set_version(self.store.data_version)
+        self._bm25 = None
+        return {
+            "kb": self.kb,
+            "document_key": logical_key,
+            "display_name": display_name,
+            "chunks_deleted": deleted,
+            "total_chunks": len(self.store),
+            "doc_count": int(self.store.meta.get("doc_count") or 0),
+            "kb_version": int(self.store.meta.get("kb_version") or 0),
+            "revision_count": int(self.store.meta.get("revision_count") or 0),
+        }
 
     def add_texts(self, texts: list[str], source: str = "manual_input") -> int:
         """直接写入文本(不经过文件解析),便于测试与「用户粘贴一段文字」的场景。

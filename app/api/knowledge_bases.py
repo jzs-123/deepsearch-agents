@@ -85,12 +85,18 @@ def safe_session_upload_name(value: str) -> str:
 def public_kb_summary(item: dict, backend: str) -> dict:
     """去掉磁盘路径等内部字段，并附上规模建议。"""
     chunk_count = int(item.get("chunk_count", 0) or 0)
+    doc_count = int(item.get("doc_count", 0) or 0)
+    kb_version = int(item.get("kb_version", 0) or (1 if chunk_count > 0 else 0))
+    revision_count = int(item.get("revision_count", 0) or 0)
     recommendation = "当前规模适合本地索引"
     if chunk_count >= 100_000 and backend != "qdrant":
         recommendation = "片段已达十万级，建议切换 Qdrant；远程模式可关闭 BM25 避免首查全量加载"
     return {
         "name": item.get("name", ""),
         "chunk_count": chunk_count,
+        "doc_count": doc_count,
+        "kb_version": kb_version,
+        "revision_count": revision_count,
         "embedding": item.get("embedding", ""),
         "updated_at": item.get("updated_at", ""),
         "data_version": int(item.get("data_version", 0) or 0),

@@ -342,16 +342,41 @@ def list_knowledge_bases(data_dir: Path) -> list[dict]:
                 meta = {}
         chunks_path = item / CHUNKS_FILE
         count = meta.get("chunk_count")
-        if count is None:
-            count = 0
-            if chunks_path.exists():
-                with chunks_path.open("r", encoding="utf-8") as f:
-                    count = sum(1 for line in f if line.strip())
+        doc_count = meta.get("doc_count")
+        if (count is None or doc_count is None) and chunks_path.exists():
+            line_count = 0
+            doc_keys: set[str] = set()
+            with chunks_path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    line_count += 1
+                    if doc_count is None:
+                        try:
+                            raw = json.loads(line)
+                            md = raw.get("metadata") or {}
+                            key = str(md.get("document_key") or raw.get("source_path") or raw.get("source") or "").strip().lower()
+                            if key:
+                                doc_keys.add(key)
+                        except json.JSONDecodeError:
+                            pass
+            if count is None:
+                count = line_count
+            if doc_count is None:
+                doc_count = len(doc_keys)
+        count = int(count or 0)
+        doc_count = int(doc_count or 0)
+        kb_version = int(meta.get("kb_version") or (1 if count > 0 else 0))
+        revision_count = int(meta.get("revision_count") or 0)
         result.append(
             {
                 "name": item.name,
                 "path": str(item),
-                "chunk_count": int(count),
+                "chunk_count": count,
+                "doc_count": doc_count,
+                "kb_version": kb_version,
+                "revision_count": revision_count,
                 "embedding": meta.get("embedding_fingerprint", ""),
                 "updated_at": meta.get("updated_at", ""),
                 "data_version": int(meta.get("data_version", 0) or 0),
